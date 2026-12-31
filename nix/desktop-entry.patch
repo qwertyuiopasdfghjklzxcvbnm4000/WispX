@@ -1,0 +1,72 @@
+--- a/src/platform/linux/desktop.rs
++++ b/src/platform/linux/desktop.rs
+@@ -37,3 +37,30 @@ pub fn autostart_path() -> io::Result<PathBuf> {
++const NIX_STORE: &str = "/nix/store";
++
++/// The `WispX` command to put in desktop entries. `current_exe` would be the program
++/// behind the Nix wrapper, in a store path that later upgrades leave behind, so this
++/// prefers the link in a Nix profile. `nix run` has none and uses this package's wrapper.
++fn public_exe() -> PathBuf {
++    std::env::var_os("PATH")
++        .iter()
++        .flat_map(std::env::split_paths)
++        .map(|dir| dir.join("WispX"))
++        .find(|exe| {
++            exe.is_absolute()
++                && !exe.starts_with(NIX_STORE)
++                && fs::canonicalize(exe).is_ok_and(|target| target.starts_with(NIX_STORE))
++        })
++        .unwrap_or_else(|| concat!(env!("out"), "/bin/WispX").into())
++}
++/// Whether an installed profile already provides the launcher entry and icon. Store paths
++/// don't count: they come from this process's environment, which portals don't share.
++pub fn has_packaged_entry() -> bool {
++    std::env::var_os("XDG_DATA_DIRS")
++        .iter()
++        .flat_map(std::env::split_paths)
++        .filter(|dir| dir.is_absolute() && !dir.starts_with(NIX_STORE))
++        .any(|dir| dir.join(format!("applications/{APP_ID}.desktop")).exists())
++}
++
+ /// Quotes an Exec argument per the Desktop Entry spec, then escapes it as a string value.
+ pub fn exec_argument(path: &Path) -> String {
+     let path = path.to_string_lossy();
+@@ -76,10 +103,15 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
+     crate::settings::atomic_write(path, bytes)
+ }
+ /// Writes the launcher entry and icon for this executable; `--uninstall` removes them.
++/// A packaged entry replaces them unless the user already has their own, which would
++/// shadow it and so must stay current.
+ pub fn integrate() -> io::Result<()> {
+-    let exe = std::env::current_exe()?;
+-    write_if_changed(&icon_path()?, ICON)?;
+-    write_if_changed(&entry_path()?, entry(&exe, false).as_bytes())?;
++    let exe = public_exe();
++    let launcher = entry_path()?;
++    if launcher.exists() || !has_packaged_entry() {
++        write_if_changed(&icon_path()?, ICON)?;
++        write_if_changed(&launcher, entry(&exe, false).as_bytes())?;
++    }
+     // A moved or updated binary keeps starting at sign-in.
+     if startup_enabled() {
+         write_if_changed(&autostart_path()?, entry(&exe, true).as_bytes())?;
+@@ -92,7 +124,7 @@ pub fn startup_enabled() -> bool {
+ pub fn set_startup(enabled: bool) -> io::Result<()> {
+     let path = autostart_path()?;
+     if enabled {
+-        write_if_changed(&path, entry(&std::env::current_exe()?, true).as_bytes())
++        write_if_changed(&path, entry(&public_exe(), true).as_bytes())
+     } else {
+         match fs::remove_file(path) {
+             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+--- a/src/platform/linux/diagnose.rs
++++ b/src/platform/linux/diagnose.rs
+@@ -154,7 +154,7 @@ pub fn run() -> i32 {
+     let exists = |path: std::io::Result<std::path::PathBuf>| path.is_ok_and(|p| p.exists());
+     println!(
+         "desktop entry ({APP_ID}): {}, start at sign-in: {}",
+-        yes(exists(desktop::entry_path())),
++        yes(exists(desktop::entry_path()) || desktop::has_packaged_entry()),
+         yes(desktop::startup_enabled())
+     );
+     0

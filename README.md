@@ -17,6 +17,22 @@ Transcribes with ChatGPT using your existing Codex sign-in. No API key needed.
 - **Linux:** unpack `WispX-linux-x86_64.tar.gz` somewhere permanent and run `WispX`. Run `WispX --diagnose` if something doesn't work.
 - Requires the [Codex app](https://openai.com/codex/) (or CLI on Linux) signed in with ChatGPT.
 
+On NixOS (x86_64 or aarch64), run WispX from a local checkout with its libraries and tools included.
+
+```sh
+nix run .
+```
+
+Install it to your profile to get the `WispX` and `wispx` commands.
+
+```sh
+nix profile add .#wispx
+```
+
+An installed WispX uses the launcher from your profile, while `nix run` adds one for your user. `WispX --uninstall` (`nix run . -- --uninstall` without a profile install) removes that launcher and the sign-in entry but keeps your settings. Run it before `nix profile remove wispx`.
+
+The host system must provide the audio server and desktop portals.
+
 ## Use
 
 | Keys | Action |
