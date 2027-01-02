@@ -46,6 +46,8 @@ pub struct Summary {
     pub tldr: String,
     pub decisions: Vec<String>,
     pub action_items: Vec<ActionItem>,
+    #[serde(skip)]
+    pub highlights: Vec<String>,
     /// How much of the session the summary was built from, when it was built in parts.
     #[serde(skip)]
     pub coverage: Option<String>,
@@ -336,7 +338,15 @@ pub fn markdown(doc: &Document) -> String {
         out.push_str(&format!("\n> {warning}\n"));
     }
     if let Some(summary) = doc.summary {
-        out.push_str(&format!("\n## TL;DR\n\n{}\n", summary.tldr));
+        if !summary.tldr.is_empty() {
+            out.push_str(&format!("\n## TL;DR\n\n{}\n", summary.tldr));
+        }
+        if !summary.highlights.is_empty() {
+            out.push_str("\n## Highlights\n\n");
+            for highlight in &summary.highlights {
+                out.push_str(&format!("- {highlight}\n"));
+            }
+        }
         if let Some(coverage) = &summary.coverage {
             out.push_str(&format!("\n_{coverage}_\n"));
         }
@@ -598,6 +608,7 @@ mod tests {
                     task: "Email".into(),
                 },
             ],
+            highlights: Vec::new(),
             coverage: None,
         };
         let text = markdown(&Document {

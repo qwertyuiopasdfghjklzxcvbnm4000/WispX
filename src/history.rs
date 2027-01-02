@@ -9,7 +9,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::RefCell,
     fs, io,
     path::{Path, PathBuf},
     time::Duration,
@@ -150,7 +149,7 @@ impl HistoryStore {
             },
             Entry {
                 at: now - 4 * day,
-                text: "Move Paragraph and Label into components.slint so Listen and History share the same wrapped text helper.".into(),
+                text: "Put the release notes next to the changelog so nobody has to go looking for them.".into(),
                 spoken_ms: 5_400,
             },
         ];
@@ -235,16 +234,14 @@ impl HistoryStore {
 pub fn remember(
     dictation: &Dictation,
     settings: &Settings,
-    stats: &RefCell<StatsStore>,
-    history: &RefCell<HistoryStore>,
+    stats: &mut StatsStore,
+    history: &mut HistoryStore,
 ) {
-    if let Err(error) = stats.borrow_mut().record(&dictation.text, dictation.spoken) {
+    if let Err(error) = stats.record(&dictation.text, dictation.spoken) {
         eprintln!("Statistics: {error}");
     }
     if settings.save_history
-        && let Err(error) = history
-            .borrow_mut()
-            .record(&dictation.text, dictation.spoken)
+        && let Err(error) = history.record(&dictation.text, dictation.spoken)
     {
         eprintln!("History: {error}");
     }
@@ -348,8 +345,8 @@ mod tests {
     #[test]
     fn remember_skips_history_when_toggle_is_off_and_saves_when_on() {
         let dir = temp_dir("toggle");
-        let stats = RefCell::new(StatsStore::at(dir.join("stats.json")));
-        let history = RefCell::new(HistoryStore::at(dir.join("history.json")));
+        let mut stats = StatsStore::at(dir.join("stats.json"));
+        let mut history = HistoryStore::at(dir.join("history.json"));
         let dictation = Dictation {
             text: "hello world".into(),
             delivery: Delivery::Pasted,
@@ -357,15 +354,15 @@ mod tests {
         };
         let mut settings = Settings::default();
         assert!(!settings.save_history);
-        remember(&dictation, &settings, &stats, &history);
-        assert!(history.borrow().value.entries.is_empty());
+        remember(&dictation, &settings, &mut stats, &mut history);
+        assert!(history.value.entries.is_empty());
         assert!(!dir.join("history.json").exists());
-        assert_eq!(stats.borrow().value.summary(stats::today()).total_words, 2);
+        assert_eq!(stats.value.summary(stats::today()).total_words, 2);
 
         settings.save_history = true;
-        remember(&dictation, &settings, &stats, &history);
-        assert_eq!(history.borrow().value.entries.len(), 1);
-        assert_eq!(history.borrow().value.entries[0].text, "hello world");
+        remember(&dictation, &settings, &mut stats, &mut history);
+        assert_eq!(history.value.entries.len(), 1);
+        assert_eq!(history.value.entries[0].text, "hello world");
         assert!(dir.join("history.json").exists());
         fs::remove_dir_all(&dir).unwrap();
     }

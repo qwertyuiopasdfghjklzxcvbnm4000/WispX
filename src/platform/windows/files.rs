@@ -38,12 +38,20 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     .map_err(io::Error::other)
 }
 
-/// Asks where to save Listen notes with the standard Save dialog, modal to `owner`.
-/// Returns `None` when the person cancels. Runs a modal loop on the calling UI thread.
-pub fn choose_save_path(
-    owner: windows::Win32::Foundation::HWND,
-    name: &str,
-) -> Result<Option<std::path::PathBuf>, String> {
+enum Dialog<'a> {
+    ImportModel,
+    SaveNotes(&'a str),
+}
+
+pub fn pick_model() -> Result<Option<std::path::PathBuf>, String> {
+    choose(&Dialog::ImportModel)
+}
+
+pub fn choose_save_path(name: &str) -> Result<Option<std::path::PathBuf>, String> {
+    choose(&Dialog::SaveNotes(name))
+}
+
+fn choose(kind: &Dialog) -> Result<Option<std::path::PathBuf>, String> {
     use windows::{
         Win32::{
             Foundation::ERROR_CANCELLED,
@@ -52,8 +60,9 @@ pub fn choose_save_path(
                 CoTaskMemFree, CoUninitialize,
             },
             UI::Shell::{
-                Common::COMDLG_FILTERSPEC, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
-                FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH,
+                Common::COMDLG_FILTERSPEC, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+                FOS_OVERWRITEPROMPT, FileOpenDialog, FileSaveDialog, IFileDialog,
+                SIGDN_FILESYSPATH,
             },
         },
         core::{HRESULT, w},
@@ -63,24 +72,40 @@ pub fn choose_save_path(
     unsafe {
         let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
         let result = (|| -> windows::core::Result<Option<std::path::PathBuf>> {
-            let dialog: IFileSaveDialog =
-                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
-            dialog.SetFileTypes(&[
-                COMDLG_FILTERSPEC {
-                    pszName: w!("Markdown"),
-                    pszSpec: w!("*.md"),
-                },
-                COMDLG_FILTERSPEC {
-                    pszName: w!("Text"),
-                    pszSpec: w!("*.txt"),
-                },
-            ])?;
-            dialog.SetDefaultExtension(w!("md"))?;
-            dialog.SetTitle(w!("Save notes"))?;
-            let name = wide(name);
-            dialog.SetFileName(PCWSTR(name.as_ptr()))?;
-            dialog.SetOptions(dialog.GetOptions()? | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM)?;
-            match dialog.Show(Some(owner)) {
+            let class = match kind {
+                Dialog::ImportModel => &FileOpenDialog,
+                Dialog::SaveNotes(_) => &FileSaveDialog,
+            };
+            let dialog: IFileDialog = CoCreateInstance(class, None, CLSCTX_INPROC_SERVER)?;
+            let option = match kind {
+                Dialog::ImportModel => {
+                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                        pszName: w!("whisper.cpp models"),
+                        pszSpec: w!("*.bin"),
+                    }])?;
+                    dialog.SetTitle(w!("Import a speech model"))?;
+                    FOS_FILEMUSTEXIST
+                }
+                Dialog::SaveNotes(name) => {
+                    dialog.SetFileTypes(&[
+                        COMDLG_FILTERSPEC {
+                            pszName: w!("Markdown"),
+                            pszSpec: w!("*.md"),
+                        },
+                        COMDLG_FILTERSPEC {
+                            pszName: w!("Text"),
+                            pszSpec: w!("*.txt"),
+                        },
+                    ])?;
+                    dialog.SetDefaultExtension(w!("md"))?;
+                    dialog.SetTitle(w!("Save notes"))?;
+                    let name = wide(name);
+                    dialog.SetFileName(PCWSTR(name.as_ptr()))?;
+                    FOS_OVERWRITEPROMPT
+                }
+            };
+            dialog.SetOptions(dialog.GetOptions()? | option | FOS_FORCEFILESYSTEM)?;
+            match dialog.Show(None) {
                 Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
                     return Ok(None);
                 }

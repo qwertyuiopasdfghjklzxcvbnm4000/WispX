@@ -75,6 +75,7 @@ wait_gone() { for _ in $(seq 100); do running "$1" || return 0; sleep 0.1; done;
 
 run "$exe" --diagnose >"$root/wayland-diagnose.log" 2>&1
 check "diagnose sees the layer shell" grep -q "pill: layer shell" "$root/wayland-diagnose.log"
+check "diagnose defaults to this computer" grep -q "transcription: on this computer" "$root/wayland-diagnose.log"
 check "diagnose sees the GlobalShortcuts portal" grep -q "GlobalShortcuts v" "$root/wayland-diagnose.log"
 cat "$root/wayland-diagnose.log"
 
@@ -104,10 +105,9 @@ windows() {
     run qdbus6 org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "$name" >/dev/null || true
     { grep "WISPX-WINDOW" "$root/kwin.log" || true; } | sed 's/^.*WISPX-WINDOW/window:/' | sort -u >"$root/windows.log"
 }
-# A fresh font cache makes the first Options window slow to appear.
-for _ in $(seq 30); do windows; grep -q "WispX Options" "$root/windows.log" && break; sleep 0.5; done
+for _ in $(seq 30); do windows; grep -q "| WispX |" "$root/windows.log" && break; sleep 0.5; done
 cat "$root/windows.log"
-check "Options opened on the second launch" grep -q "WispX Options" "$root/windows.log"
+check "the window opened on the second launch" grep -q "| WispX |" "$root/windows.log"
 check "the pill never takes input" bash -c "grep '| 480x120 |' '$root/windows.log' | grep -q 'wantsInput=false'"
 
 run "$exe" --quit || true
@@ -124,9 +124,9 @@ if [[ -n "$x11pid" ]]; then
 fi
 
 timeout 60 env -i "${base[@]}" "$exe" --options-tour "$out/options" >"$root/tour.log" 2>&1 || true
-check "Options tour saved six pages" test "$(ls "$out/options" 2>/dev/null | wc -l)" -eq 6
+check "the tour saved every page" test "$(ls "$out/options" 2>/dev/null | wc -l)" -eq 23
 "$exe" --pill-tour "$out/pill" >/dev/null || true
-check "pill tour painted every state" test "$(ls "$out/pill" 2>/dev/null | wc -l)" -eq 14
+check "pill tour painted every state" test "$(ls "$out/pill" 2>/dev/null | wc -l)" -eq 16
 
 for log in "$root"/wayland-app.log "$root"/x11-app.log; do
     check "no panic in $(basename "$log")" bash -c "! grep -q panicked '$log'"

@@ -8,10 +8,10 @@ use super::{
 use crate::{
     audio::{
         capture::{Capture, CaptureError},
-        opus,
         recorder::Levels,
     },
-    transcribe::{ChatGpt, TranscribeError},
+    settings::Mode,
+    transcribe::{Route, TranscribeError},
 };
 use std::{
     collections::VecDeque,
@@ -24,9 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Encoded chunks allowed to wait for upload: several minutes of audio, a few MB.
 pub const QUEUE_LIMIT: usize = 12;
-const WORKERS: usize = 2;
+const LOCAL_QUEUE_LIMIT: usize = 90;
 const TICK: Duration = Duration::from_millis(100);
 const ATTEMPTS: u32 = 3;
 
@@ -47,19 +46,26 @@ pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 pub struct Job {
     pub part: Part,
     /// `None` for a silent chunk, which needs no upload.
-    pub audio: Option<Vec<u8>>,
+    pub audio: Option<Vec<i16>>,
     pub duration_ms: u64,
 }
-#[derive(Default)]
 struct Queue {
     state: Mutex<(VecDeque<Job>, bool)>,
     ready: Condvar,
+    limit: usize,
 }
 impl Queue {
+    fn new(limit: usize) -> Self {
+        Self {
+            state: Mutex::default(),
+            ready: Condvar::new(),
+            limit,
+        }
+    }
     /// Hands back the job when the queue is full.
     fn push(&self, job: Job) -> Result<usize, Job> {
         let mut state = self.state.lock().expect("queue lock");
-        if state.0.len() >= QUEUE_LIMIT {
+        if state.0.len() >= self.limit {
             return Err(job);
         }
         state.0.push_back(job);
@@ -91,15 +97,44 @@ impl Queue {
 
 /// Transcribes one chunk: retries brief outages, treats too-short audio as no speech.
 pub trait Transcriber: Send + Sync + 'static {
-    fn transcribe(&self, audio: &[u8], duration_ms: u64) -> Result<String, TranscribeError>;
+    fn transcribe(
+        &self,
+        audio: &[i16],
+        duration_ms: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<String, TranscribeError>;
+    fn workers(&self) -> usize {
+        2
+    }
+    fn queue_limit(&self) -> usize {
+        QUEUE_LIMIT
+    }
 }
-pub struct Cloud {
-    pub client: ChatGpt,
+pub struct Routed {
+    pub route: Route,
     pub language: String,
 }
-impl Transcriber for Cloud {
-    fn transcribe(&self, audio: &[u8], duration_ms: u64) -> Result<String, TranscribeError> {
-        self.client.transcribe(audio, duration_ms, &self.language)
+impl Transcriber for Routed {
+    fn transcribe(
+        &self,
+        audio: &[i16],
+        duration_ms: u64,
+        cancelled: &AtomicBool,
+    ) -> Result<String, TranscribeError> {
+        self.route
+            .transcribe(audio, duration_ms, &self.language, cancelled)
+    }
+    fn workers(&self) -> usize {
+        match self.route.mode() {
+            Mode::Local => 1,
+            Mode::Cloud => 2,
+        }
+    }
+    fn queue_limit(&self) -> usize {
+        match self.route.mode() {
+            Mode::Local => LOCAL_QUEUE_LIMIT,
+            Mode::Cloud => QUEUE_LIMIT,
+        }
     }
 }
 fn retryable(error: &TranscribeError) -> bool {
@@ -124,7 +159,7 @@ fn upload(
     };
     let mut attempt = 0;
     loop {
-        match transcriber.transcribe(audio, job.duration_ms) {
+        match transcriber.transcribe(audio, job.duration_ms, cancelled) {
             Ok(text) => return Outcome::Text(text),
             Err(TranscribeError::TooShort) => return Outcome::Text(String::new()),
             Err(error) if retryable(&error) && attempt + 1 < ATTEMPTS => {
@@ -190,7 +225,7 @@ impl Session {
     ) -> Self {
         let levels = capture.levels();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let queue = Arc::new(Queue::default());
+        let queue = Arc::new(Queue::new(transcriber.queue_limit()));
         let (stop, stopped) = mpsc::channel();
         {
             let (queue, cancelled, sink) = (queue.clone(), cancelled.clone(), sink.clone());
@@ -199,7 +234,7 @@ impl Session {
                 .spawn(move || record(capture, &stopped, &queue, &cancelled, &sink))
                 .expect("spawn Listen capture");
         }
-        for _ in 0..WORKERS {
+        for _ in 0..transcriber.workers() {
             let (queue, cancelled, sink, transcriber) = (
                 queue.clone(),
                 cancelled.clone(),
@@ -241,20 +276,7 @@ fn record(
     let enqueue = |chunker_chunk: super::chunker::Chunk| {
         let part = chunker_chunk.part;
         let duration_ms = chunker_chunk.pcm.len() as u64 * 1000 / 16_000;
-        let audio = if chunker_chunk.silent {
-            None
-        } else {
-            match opus::encode(&chunker_chunk.pcm) {
-                Ok(webm) => Some(webm),
-                Err(error) => {
-                    sink(Event::Chunk(
-                        part,
-                        Outcome::Failed(format!("couldn't encode audio ({error})")),
-                    ));
-                    return;
-                }
-            }
-        };
+        let audio = (!chunker_chunk.silent).then_some(chunker_chunk.pcm);
         match queue.push(Job {
             part,
             audio,
@@ -311,7 +333,7 @@ mod tests {
         replies: Mutex<VecDeque<Result<String, TranscribeError>>>,
     }
     impl Transcriber for Script {
-        fn transcribe(&self, _: &[u8], _: u64) -> Result<String, TranscribeError> {
+        fn transcribe(&self, _: &[i16], _: u64, _: &AtomicBool) -> Result<String, TranscribeError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.replies
                 .lock()
@@ -377,7 +399,7 @@ mod tests {
 
     #[test]
     fn a_full_queue_refuses_instead_of_blocking_and_drains_after_close() {
-        let queue = Queue::default();
+        let queue = Queue::new(QUEUE_LIMIT);
         for i in 0..QUEUE_LIMIT as u64 {
             assert!(queue.push(job(i)).is_ok());
         }
@@ -388,7 +410,7 @@ mod tests {
             std::iter::from_fn(|| queue.pop(&never).map(|(j, _)| j.part.index)).collect();
         assert_eq!(drained, (0..QUEUE_LIMIT as u64).collect::<Vec<_>>());
         let cancelled = AtomicBool::new(true);
-        let queue = Queue::default();
+        let queue = Queue::new(QUEUE_LIMIT);
         assert!(queue.push(job(0)).is_ok());
         assert!(queue.pop(&cancelled).is_none());
     }
@@ -400,7 +422,7 @@ mod tests {
             let events = events.clone();
             Arc::new(move |event| events.lock().unwrap().push(event))
         };
-        let queue = Queue::default();
+        let queue = Queue::new(QUEUE_LIMIT);
         for i in 0..5 {
             queue.push(job(i)).ok().unwrap();
         }
@@ -416,11 +438,16 @@ mod tests {
         assert_eq!(chunks, 5);
 
         events.lock().unwrap().clear();
-        let queue = Queue::default();
+        let queue = Queue::new(QUEUE_LIMIT);
         queue.push(job(0)).ok().unwrap();
         struct CancelDuringUpload(Arc<AtomicBool>);
         impl Transcriber for CancelDuringUpload {
-            fn transcribe(&self, _: &[u8], _: u64) -> Result<String, TranscribeError> {
+            fn transcribe(
+                &self,
+                _: &[i16],
+                _: u64,
+                _: &AtomicBool,
+            ) -> Result<String, TranscribeError> {
                 self.0.store(true, Ordering::SeqCst);
                 Ok("late".into())
             }
@@ -532,7 +559,7 @@ mod tests {
         let (sink, events) = collect();
         let (stop, stopped) = mpsc::channel();
         drop(stop);
-        let queue = Queue::default();
+        let queue = Queue::new(QUEUE_LIMIT);
         let cancelled = AtomicBool::new(false);
         record(capture, &stopped, &queue, &cancelled, &sink);
         let ended = events

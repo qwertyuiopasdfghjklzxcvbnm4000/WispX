@@ -1,11 +1,7 @@
-//! Freedesktop integration: launcher entry, icon, sign-in autostart and Options styling.
-//!
 //! Portals identify an unsandboxed program by a desktop entry named after its
 //! application ID, so the entry is what lets Plasma show "WispX" in its shortcut
 //! and remote-control dialogs. Nothing here needs root.
 use super::APP_ID;
-use crate::ui::{Glyphs, OptionsWindow};
-use slint::ComponentHandle;
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -58,7 +54,7 @@ pub fn exec_argument(path: &Path) -> String {
 pub fn entry(exe: &Path, background: bool) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nName=WispX\nGenericName=Dictation\n\
-         Comment=Hold a shortcut to dictate with ChatGPT\nExec={}{}\nIcon={APP_ID}\n\
+         Comment=Hold a shortcut to dictate, privately on your computer\nExec={}{}\nIcon={APP_ID}\n\
          Terminal=false\nCategories=Utility;Accessibility;\nStartupNotify=false\n{}",
         exec_argument(exe),
         if background { " --background" } else { "" },
@@ -111,36 +107,6 @@ pub fn remove() -> io::Result<Vec<PathBuf>> {
         }
     }
     Ok(removed)
-}
-
-/// Linux has no Segoe icon font and no nearby-text reader yet.
-pub fn style_options(window: &OptionsWindow) {
-    let glyphs = window.global::<Glyphs>();
-    glyphs.set_account("☺".into());
-    glyphs.set_shortcut("⌨".into());
-    glyphs.set_audio("♪".into());
-    glyphs.set_cleanup("✎".into());
-    glyphs.set_stats("↗".into());
-    glyphs.set_reset("↺".into());
-    glyphs.set_general("⚙".into());
-    glyphs.set_signed_in("✓".into());
-    glyphs.set_signed_out("⚠".into());
-    glyphs.set_language("⊕".into());
-    glyphs.set_sounds("♫".into());
-    glyphs.set_lower_audio("♩".into());
-    glyphs.set_idle_pill("▬".into());
-    glyphs.set_startup("↻".into());
-    glyphs.set_context("¶".into());
-    glyphs.set_dictionary("≡".into());
-    glyphs.set_listen("☊".into());
-    glyphs.set_history("⟲".into());
-    glyphs.set_copy("❐".into());
-    window.set_startup_title("Start when you sign in".into());
-    window.set_context_detail(
-        "Send up to 2,000 characters around your cursor so punctuation and wording flow. \
-         Never from password fields. Works in apps that share text with accessibility tools."
-            .into(),
-    );
 }
 
 #[cfg(test)]

@@ -10,11 +10,36 @@ use windows::{
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::*,
         },
-        UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow},
+        UI::WindowsAndMessaging::{
+            NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SystemParametersInfoW, ULW_ALPHA,
+            UpdateLayeredWindow,
+        },
     },
     core::{PCWSTR, Result, w},
 };
 use windows_numerics::{Matrix3x2, Vector2};
+
+struct Mark {
+    reach: f32,
+    foot: f32,
+    shoulder: f32,
+    peak: f32,
+    blocks: &'static [(f32, f32, f32, f32)],
+}
+const PADLOCK: Mark = Mark {
+    reach: 2.6,
+    foot: -1.0,
+    shoulder: -3.0,
+    peak: -6.4,
+    blocks: &[(-4.0, -1.0, 4.0, 5.0)],
+};
+const HEADPHONES: Mark = Mark {
+    reach: 4.6,
+    foot: 2.0,
+    shoulder: 0.0,
+    peak: -6.2,
+    blocks: &[(-5.6, 0.0, -2.6, 5.0), (2.6, 0.0, 5.6, 5.0)],
+};
 
 pub struct Renderer {
     dc: HDC,
@@ -24,7 +49,6 @@ pub struct Renderer {
     target: ID2D1DCRenderTarget,
     write: IDWriteFactory,
     font: IDWriteTextFormat,
-    icon: IDWriteTextFormat,
     pub width: i32,
     pub height: i32,
     pub scale: f64,
@@ -84,13 +108,18 @@ impl Renderer {
                 )?;
                 target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-                let name = super::super::files::wide(super::super::fonts::family(
-                    &write,
-                    "Segoe UI Variable Display",
-                    "Segoe UI",
-                )?);
+                let mut metrics = NONCLIENTMETRICSW {
+                    cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+                    ..Default::default()
+                };
+                SystemParametersInfoW(
+                    SPI_GETNONCLIENTMETRICS,
+                    metrics.cbSize,
+                    Some(std::ptr::from_mut(&mut metrics).cast()),
+                    Default::default(),
+                )?;
                 let font = write.CreateTextFormat(
-                    PCWSTR(name.as_ptr()),
+                    PCWSTR(metrics.lfMessageFont.lfFaceName.as_ptr()),
                     None,
                     DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     DWRITE_FONT_STYLE_NORMAL,
@@ -101,21 +130,6 @@ impl Renderer {
                 font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 font.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                let name = super::super::files::wide(super::super::fonts::family(
-                    &write,
-                    "Segoe Fluent Icons",
-                    "Segoe MDL2 Assets",
-                )?);
-                let icon = write.CreateTextFormat(
-                    PCWSTR(name.as_ptr()),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    11.0,
-                    w!("en-us"),
-                )?;
-                icon.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 let ellipsis = write.CreateEllipsisTrimmingSign(&font)?;
                 font.SetTrimming(
                     &DWRITE_TRIMMING {
@@ -132,7 +146,6 @@ impl Renderer {
                     target,
                     write,
                     font,
-                    icon,
                     width,
                     height,
                     scale,
@@ -336,20 +349,40 @@ impl Renderer {
                     &color(1.0, 1.0, 1.0, 217.0 / 255.0 * lock_opacity),
                     None,
                 )?;
-                // Segoe Fluent Icons: Headphone for Listen, Lock for hands-free.
-                self.target.DrawText(
-                    &[if listening { 0xe7f6 } else { 0xe72e }],
-                    &self.icon,
-                    &D2D_RECT_F {
-                        left: left + 14.0,
-                        top,
-                        right: left + 28.0,
-                        bottom: rect.bottom,
-                    },
-                    &brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
+                let mark = if listening { &HEADPHONES } else { &PADLOCK };
+                let at = |x: f32, y: f32| Vector2 {
+                    X: left + 21.0 + x,
+                    Y: center_y + y,
+                };
+                let arch = self.target.GetFactory()?.CreatePathGeometry()?;
+                let sink = arch.Open()?;
+                sink.BeginFigure(at(-mark.reach, mark.foot), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(at(-mark.reach, mark.shoulder));
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: at(-mark.reach, mark.peak),
+                    point2: at(mark.reach, mark.peak),
+                    point3: at(mark.reach, mark.shoulder),
+                });
+                sink.AddLine(at(mark.reach, mark.foot));
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                sink.Close()?;
+                self.target.DrawGeometry(&arch, &brush, 1.3, None);
+                for &(x0, y0, x1, y1) in mark.blocks {
+                    let (from, to) = (at(x0, y0), at(x1, y1));
+                    self.target.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: from.X,
+                                top: from.Y,
+                                right: to.X,
+                                bottom: to.Y,
+                            },
+                            radiusX: 1.2,
+                            radiusY: 1.2,
+                        },
+                        &brush,
+                    );
+                }
             }
             let elapsed = now.duration_since(state.locked_at).as_secs_f64() - 0.2;
             let pulse = if elapsed < 0.0 {

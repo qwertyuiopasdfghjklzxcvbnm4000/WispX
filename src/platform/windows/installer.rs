@@ -52,7 +52,9 @@ fn shortcut() -> Result<(), Box<dyn std::error::Error>> {
             link.SetPath(PCWSTR(exe.as_ptr()))?;
             link.SetWorkingDirectory(PCWSTR(dir.as_ptr()))?;
             link.SetIconLocation(PCWSTR(exe.as_ptr()), 0)?;
-            link.SetDescription(w!("WispX: hold Ctrl+Win to dictate with ChatGPT"))?;
+            link.SetDescription(w!(
+                "WispX: hold Ctrl+Win to dictate, privately on your computer"
+            ))?;
             let persist: IPersistFile = link.cast()?;
             persist.Save(PCWSTR(link_path.as_ptr()), true)
         })();
@@ -130,15 +132,28 @@ pub fn uninstall() -> io::Result<()> {
     if dir.file_name().and_then(|n| n.to_str()) != Some("WispX") {
         return Err(io::Error::other("Invalid installation directory"));
     }
+    if let Ok(data) = crate::settings::data_dir() {
+        crate::local::uninstall(&data)?;
+        crate::licenses::remove(&data.join("licenses"));
+        let _ = fs::remove_dir(data);
+    }
     let _ = fs::remove_file(shortcut_path()?);
     let _ = startup::set(false);
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        let _ = fs::remove_dir_all(PathBuf::from(appdata).join("WispX"));
+        let folder = PathBuf::from(appdata).join("WispX");
+        for file in ["settings.json", "stats.json"] {
+            let _ = fs::remove_file(folder.join(file));
+        }
+        let _ = fs::remove_dir(folder);
     }
     // PowerShell waits for this exe to exit, then removes only the verified install directory.
     let escaped = dir.to_string_lossy().replace('\'', "''");
-    let script =
-        format!("Start-Sleep -Seconds 2; Remove-Item -LiteralPath '{escaped}' -Recurse -Force");
+    let script = format!(
+        "Wait-Process -Id {} -Timeout 30 -ErrorAction SilentlyContinue; \
+         Remove-Item -LiteralPath '{escaped}\\WispX.exe' -Force; \
+         [IO.Directory]::Delete('{escaped}')",
+        std::process::id()
+    );
     use std::os::windows::process::CommandExt;
     Command::new("powershell.exe")
         .args([

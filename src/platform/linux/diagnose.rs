@@ -5,7 +5,15 @@ use super::{
     paste::Paster,
     session::{Protocol, Session},
 };
-use crate::{audio::recorder, settings::SettingsStore, transcribe::auth};
+use crate::{
+    audio::recorder,
+    local::{
+        engine::{Engine, Origin},
+        library::{self, Library},
+    },
+    settings::{Mode, Settings, SettingsStore, data_dir},
+    transcribe::auth,
+};
 use cpal::traits::{DeviceTrait, HostTrait};
 use smithay_client_toolkit::reexports::client::{
     Connection, Dispatch, QueueHandle,
@@ -53,6 +61,47 @@ fn yes(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
+fn local(settings: &Settings) {
+    println!("transcription: on this computer (nothing is sent anywhere)");
+    let data = match data_dir() {
+        Ok(data) => data,
+        Err(error) => return println!("speech models: unavailable ({error})"),
+    };
+    match Engine::find(&data) {
+        Some(engine) => println!(
+            "speech engine: {} ({})",
+            engine.program().display(),
+            match engine.origin() {
+                Origin::Bundled => "included with WispX",
+                Origin::System => "from PATH",
+            }
+        ),
+        None => println!("speech engine: missing, install whisper.cpp 1.9 or newer"),
+    }
+    let installed = Library::at(data.join("models")).scan().installed;
+    println!(
+        "speech models: {} installed, {}",
+        installed.len(),
+        match library::selected(&installed, &settings.model) {
+            Some(model) => format!("using {}", model.name),
+            None => "none selected".into(),
+        }
+    );
+}
+fn cloud() {
+    println!("transcription: ChatGPT (audio is uploaded)");
+    let login = auth::login();
+    println!(
+        "codex login: {}",
+        match login.as_ref().map(|l| l.mode) {
+            Some(auth::AuthMode::ChatGpt) => "ChatGPT (transcription and cleanup)",
+            Some(auth::AuthMode::ApiKey) => "API key (transcription only; cleanup needs ChatGPT)",
+            Some(auth::AuthMode::Unknown) => "present, unknown mode",
+            None => "missing: sign in to Codex (~/.codex/auth.json)",
+        }
+    );
+}
+
 pub fn run() -> i32 {
     let session = Session::detect();
     println!(
@@ -69,20 +118,20 @@ pub fn run() -> i32 {
             &session.desktop
         }
     );
-    match SettingsStore::load() {
-        Ok(_) => println!("settings: readable (defaults apply to anything missing)"),
-        Err(error) => println!("settings: unavailable ({error})"),
-    }
-    let login = auth::login();
-    println!(
-        "codex login: {}",
-        match login.as_ref().map(|l| l.mode) {
-            Some(auth::AuthMode::ChatGpt) => "ChatGPT (transcription and cleanup)",
-            Some(auth::AuthMode::ApiKey) => "API key (transcription only; cleanup needs ChatGPT)",
-            Some(auth::AuthMode::Unknown) => "present, unknown mode",
-            None => "missing: sign in to Codex (~/.codex/auth.json)",
+    let settings = match SettingsStore::load() {
+        Ok(store) => {
+            println!("settings: readable (defaults apply to anything missing)");
+            store.value
         }
-    );
+        Err(error) => {
+            println!("settings: unavailable ({error})");
+            Settings::default()
+        }
+    };
+    match settings.mode {
+        Mode::Local => local(&settings),
+        Mode::Cloud => cloud(),
+    }
     match recorder::input_devices() {
         Ok(devices) => println!("microphones: {}", devices.len()),
         Err(error) => println!("microphones: unavailable ({error})"),

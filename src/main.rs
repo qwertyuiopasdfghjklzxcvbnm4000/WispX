@@ -12,13 +12,15 @@ WispX: hold a shortcut, talk, let go, and the text is typed where your cursor is
 
 Usage: WispX [OPTION]
 
-  (none)               start, or open Options in the running WispX
+  (none)               start, or open the running WispX's window
   --background         start without the welcome pill (used at sign-in)
   --quit               ask the running WispX to quit
   --uninstall          quit, then remove the launcher entry, icon and sign-in entry
+  --transcribe WAV     print a 16 kHz mono recording as text, without leaving this computer
   --diagnose           report what this desktop supports, without starting WispX
   --export-sounds DIR  write the cue sounds as WAV files
-  --options-tour DIR   save screenshots of each Options page
+  --export-licenses DIR  write WispX's license and every third-party notice
+  --options-tour DIR   save screenshots of each window page
   --pill-tour DIR      paint the pill's states to PNG files, without a display
   --help, --version
 ";
@@ -37,9 +39,13 @@ fn main() {
 #[cfg(target_os = "linux")]
 fn linux() -> Result<i32, Box<dyn std::error::Error>> {
     wispx::stats::init_local_offset();
-    use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
+    use std::{
+        path::PathBuf,
+        sync::{Arc, atomic::AtomicBool},
+    };
     use wispx::{
-        audio::sounds,
+        audio::{sounds, wav},
+        licenses, local,
         platform::linux::{
             desktop, diagnose,
             instance::{self, Instance, InstanceEvent},
@@ -47,7 +53,7 @@ fn linux() -> Result<i32, Box<dyn std::error::Error>> {
             runtime::{self, Event, Runtime},
         },
         settings::SettingsStore,
-        ui::{Options, tour},
+        ui,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |flag: &str| -> Result<Option<PathBuf>, String> {
@@ -56,7 +62,7 @@ fn linux() -> Result<i32, Box<dyn std::error::Error>> {
             Some(i) => args
                 .get(i + 1)
                 .map(|v| Some(PathBuf::from(v)))
-                .ok_or_else(|| format!("{flag} needs a directory")),
+                .ok_or_else(|| format!("{flag} needs a path")),
         }
     };
     const FLAGS: [&str; 6] = [
@@ -67,7 +73,13 @@ fn linux() -> Result<i32, Box<dyn std::error::Error>> {
         "--help",
         "--version",
     ];
-    const VALUES: [&str; 3] = ["--export-sounds", "--options-tour", "--pill-tour"];
+    const VALUES: [&str; 5] = [
+        "--export-licenses",
+        "--export-sounds",
+        "--options-tour",
+        "--pill-tour",
+        "--transcribe",
+    ];
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         if VALUES.contains(&arg.as_str()) {
@@ -84,6 +96,7 @@ fn linux() -> Result<i32, Box<dyn std::error::Error>> {
     }
     if has("--version") || has("-V") {
         println!("WispX {}", env!("CARGO_PKG_VERSION"));
+        println!("{}\n{}", licenses::NOTICE, licenses::SOURCE);
         return Ok(0);
     }
     if has("--diagnose") {
@@ -91,6 +104,18 @@ fn linux() -> Result<i32, Box<dyn std::error::Error>> {
     }
     if let Some(dir) = value("--export-sounds")? {
         sounds::export(&dir)?;
+        return Ok(0);
+    }
+    if let Some(dir) = value("--export-licenses")? {
+        licenses::export(&dir)?;
+        return Ok(0);
+    }
+    if let Some(file) = value("--transcribe")? {
+        let settings = SettingsStore::load()?.value;
+        let pcm = wav::read(&file).map_err(|error| error.to_string())?;
+        let whisper = local::offline(&settings)?;
+        let text = whisper.transcribe(&pcm, &settings.language, &AtomicBool::new(false))?;
+        println!("{text}");
         return Ok(0);
     }
     if let Some(dir) = value("--pill-tour")? {
@@ -103,32 +128,19 @@ fn linux() -> Result<i32, Box<dyn std::error::Error>> {
             for path in desktop::remove()? {
                 println!("removed {}", path.display());
             }
-            println!("Settings in ~/.config/WispX and your Codex login are untouched.");
+            println!(
+                "Settings in ~/.config/WispX, speech models in ~/.local/share/WispX/models and your Codex login are untouched."
+            );
         } else if !running {
             println!("WispX isn't running.");
         }
         return Ok(0);
     }
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .select()?;
     if let Some(dir) = value("--options-tour")? {
-        let mut settings = SettingsStore::at(std::env::temp_dir().join("wispx-tour-settings.json"));
-        settings.value = SettingsStore::load()?.value;
-        settings.value.save_history = true;
-        let ui = Options::new(
-            Rc::new(RefCell::new(settings)),
-            Rc::new(RefCell::new(wispx::stats::StatsStore::load()?)),
-            Rc::new(RefCell::new(wispx::history::HistoryStore::fixture())),
-            None,
-            true,
-        )?;
-        ui.show()?;
-        let _timer = tour::start(ui, dir)?;
-        slint::run_event_loop_until_quit()?;
+        ui::tour::run(dir)?;
         return Ok(0);
     }
+    let events = runtime::events();
     let Some(_instance) = Instance::acquire(
         &instance::runtime_dir()?,
         InstanceEvent::Wake,
@@ -142,10 +154,7 @@ fn linux() -> Result<i32, Box<dyn std::error::Error>> {
         eprintln!("Desktop entry: {error}");
     }
     let app = Runtime::start(SettingsStore::load()?, has("--background"))?;
-    let result = slint::run_event_loop_until_quit();
-    Runtime::shutdown();
-    drop(app);
-    result?;
+    ui::run(app, events)?;
     Ok(0)
 }
 
@@ -160,9 +169,10 @@ fn main() {
 #[cfg(windows)]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     wispx::stats::init_local_offset();
-    use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
+    use std::{path::PathBuf, sync::Arc};
     use wispx::{
         audio::sounds,
+        licenses,
         platform::windows::{
             installer,
             instance::Instance,
@@ -170,7 +180,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             selftest,
         },
         settings::SettingsStore,
-        ui::{Options, tour},
+        ui,
     };
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let value = |flag: &str| -> Option<PathBuf> {
@@ -183,31 +193,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         sounds::export(&dir)?;
         return Ok(());
     }
+    if let Some(dir) = value("--export-licenses") {
+        licenses::export(&dir)?;
+        return Ok(());
+    }
     if let Some(request) = value("--context-probe") {
         return wispx::platform::windows::context_probe::run(&request);
     }
     if let Some(out) = value("--cleanup-probe") {
         return wispx::platform::windows::context_probe::cleanup(&out);
     }
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .renderer_name("software".into())
-        .select()?;
     if let Some(dir) = value("--options-tour") {
-        let mut settings = SettingsStore::at(std::env::temp_dir().join("wispx-tour-settings.json"));
-        settings.value = SettingsStore::load()?.value;
-        settings.value.save_history = true;
-        let ui = Options::new(
-            Rc::new(RefCell::new(settings)),
-            Rc::new(RefCell::new(wispx::stats::StatsStore::load()?)),
-            Rc::new(RefCell::new(wispx::history::HistoryStore::fixture())),
-            None,
-            true,
-        )?;
-        ui.show()?;
-        let _timer = tour::start(ui, dir)?;
-        slint::run_event_loop_until_quit()?;
-        return Ok(());
+        return ui::tour::run(dir);
     }
     if let Some(wav) = value("--selftest") {
         let index = args
@@ -217,16 +214,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let out = args
             .get(index + 2)
             .ok_or("--selftest requires a WAV and log path")?;
-        return selftest::run(
-            wav,
-            PathBuf::from(out),
-            SettingsStore::load()?.value.language,
-        );
+        return selftest::run(wav, PathBuf::from(out), SettingsStore::load()?.value);
     }
     let portable = args.iter().any(|a| a == "--portable");
     if installer::ensure_installed(portable)? {
         return Ok(());
     }
+    let events = runtime::events();
     let Some(_instance) =
         Instance::acquire(Arc::new(|event| runtime::post(Event::Instance(event))))?
     else {
@@ -237,9 +231,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         args.iter()
             .any(|a| a.to_string_lossy().eq_ignore_ascii_case("--background")),
     )?;
-    let result = slint::run_event_loop_until_quit();
-    Runtime::shutdown();
-    drop(app);
-    result?;
+    ui::run(app, events)?;
     Ok(())
 }

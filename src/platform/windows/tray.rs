@@ -1,6 +1,6 @@
 //! Native notification icon, with Explorer restart recovery and a default Options item.
 use super::files::wide;
-use crate::{settings::Settings, transcribe::auth};
+use crate::{settings::Settings, transcribe::route};
 use std::{cell::RefCell, sync::Arc};
 use windows::{
     Win32::{
@@ -29,6 +29,7 @@ struct State {
     has_transcript: bool,
     /// The Listen item's label, and whether it can be used now.
     listen: (&'static str, bool),
+    status: Option<&'static str>,
     taskbar_created: u32,
     sink: Arc<dyn Fn(TrayAction) + Send + Sync>,
 }
@@ -70,6 +71,7 @@ impl Tray {
                 settings,
                 has_transcript: false,
                 listen: ("Start listening", true),
+                status: Some("Starting…"),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 sink,
             }));
@@ -102,12 +104,19 @@ impl Tray {
             let _ = Shell_NotifyIconW(operation, &state.data);
         }
     }
-    pub fn update(&self, settings: &Settings, has_transcript: bool, listen: (&'static str, bool)) {
+    pub fn update(
+        &self,
+        settings: &Settings,
+        has_transcript: bool,
+        listen: (&'static str, bool),
+        status: Option<&'static str>,
+    ) {
         {
             let mut state = self.state.borrow_mut();
             state.settings = settings.clone();
             state.has_transcript = has_transcript;
             state.listen = listen;
+            state.status = status;
         }
         self.update_icon(NIM_MODIFY);
     }
@@ -155,17 +164,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                         sink(TrayAction::Options);
                     }
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
-                        let (title, has_transcript, listen, sink) = {
+                        let (title, has_transcript, listen, status, sink) = {
                             let state = state.borrow();
                             (
                                 format!("WispX · hold {}", state.settings.hotkey),
                                 state.has_transcript,
                                 state.listen,
+                                state.status,
                                 state.sink.clone(),
                             )
                         };
                         // TrackPopupMenu dispatches callbacks: no RefCell borrow may outlive this snapshot.
-                        let _ = menu(hwnd, &title, has_transcript, listen, &*sink);
+                        let _ = menu(hwnd, &title, has_transcript, listen, status, &*sink);
                     }
                     _ => {}
                 }
@@ -180,23 +190,16 @@ fn menu(
     title: &str,
     has_transcript: bool,
     (listen, listen_enabled): (&str, bool),
+    status: Option<&'static str>,
     sink: &dyn Fn(TrayAction),
 ) -> windows::core::Result<()> {
     // SAFETY: the popup owns copied menu strings and is destroyed after TrackPopupMenu returns.
     unsafe {
         let menu = CreatePopupMenu()?;
         let title = wide(title);
+        let status = wide(status.unwrap_or_else(route::account));
         AppendMenuW(menu, MF_STRING | MF_DISABLED, 1, PCWSTR(title.as_ptr()))?;
-        AppendMenuW(
-            menu,
-            MF_STRING | MF_DISABLED,
-            2,
-            if auth::login().is_some() {
-                w!("✓ Using your ChatGPT login from Codex")
-            } else {
-                w!("⚠ Not signed in. Open Codex and sign in")
-            },
-        )?;
+        AppendMenuW(menu, MF_STRING | MF_DISABLED, 2, PCWSTR(status.as_ptr()))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
         let listen = wide(listen);
         AppendMenuW(
@@ -221,7 +224,7 @@ fn menu(
             3,
             w!("Copy last transcript"),
         )?;
-        AppendMenuW(menu, MF_STRING, 4, w!("Options…"))?;
+        AppendMenuW(menu, MF_STRING, 4, w!("Open WispX…"))?;
         SetMenuDefaultItem(menu, 4, 0)?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
         AppendMenuW(menu, MF_STRING, 5, w!("How to use"))?;

@@ -10,8 +10,9 @@ pub mod session;
 use crate::{
     app::{MessageKind, Pill},
     audio::{capture, recorder::Levels},
-    settings::Settings,
-    transcribe::ChatGpt,
+    local::{Whisper, highlights},
+    settings::{Mode, Settings},
+    transcribe::{ChatGpt, Route},
 };
 use assembly::{Assembly, Body, Line, clock};
 use notes::{Formatted, Summary};
@@ -27,7 +28,7 @@ use std::{
 
 /// Long enough for a long meeting; bounds the transcript kept in memory.
 pub const MAX_SESSION: Duration = Duration::from_secs(4 * 3600);
-pub const UNSAVED: &str = "Save or close your last notes first (Options → Listen).";
+pub const UNSAVED: &str = "Save or close your last notes first (WispX → Listen).";
 pub const CHANGED_WHILE_SAVING: &str = "The notes changed while saving, so the file has an earlier version. Save again to include everything.";
 
 /// Ends a session's notes work: once cancelled, no further request starts. A request
@@ -46,6 +47,7 @@ impl Cancel {
 /// The cloud work around a session: transcribing chunks, then writing notes.
 /// Replaced in tests, so they never send audio or text anywhere.
 pub trait Writer: Send + Sync + 'static {
+    fn mode(&self) -> Mode;
     fn transcriber(&self, language: &str) -> Arc<dyn session::Transcriber>;
     /// `None` when cancelled before every section was done.
     fn format(
@@ -62,10 +64,52 @@ pub trait Writer: Send + Sync + 'static {
         cancel: &Cancel,
     ) -> Result<Summary, String>;
 }
-impl Writer for ChatGpt {
+impl Route {
+    pub fn writer(self) -> Arc<dyn Writer> {
+        match self {
+            Self::Local(whisper) => Arc::new(whisper),
+            Self::Cloud(client) => Arc::new(client),
+        }
+    }
+}
+impl Writer for Whisper {
+    fn mode(&self) -> Mode {
+        Mode::Local
+    }
     fn transcriber(&self, language: &str) -> Arc<dyn session::Transcriber> {
-        Arc::new(session::Cloud {
-            client: self.clone(),
+        Arc::new(session::Routed {
+            route: Route::Local(self.clone()),
+            language: language.to_owned(),
+        })
+    }
+    fn format(
+        &self,
+        lines: &[Line],
+        _: &[String],
+        cancel: &Cancel,
+        _: &dyn Fn(usize, usize),
+    ) -> Option<Formatted> {
+        let text: Vec<String> = lines.iter().map(assembly::render).collect();
+        (!cancel.cancelled()).then(|| Formatted {
+            text: text.join("\n\n"),
+            sections: 1,
+            ..Formatted::default()
+        })
+    }
+    fn summarize(&self, transcript: &str, _: Option<&str>, _: &Cancel) -> Result<Summary, String> {
+        Ok(Summary {
+            highlights: highlights::pick(transcript),
+            ..Summary::default()
+        })
+    }
+}
+impl Writer for ChatGpt {
+    fn mode(&self) -> Mode {
+        Mode::Cloud
+    }
+    fn transcriber(&self, language: &str) -> Arc<dyn session::Transcriber> {
+        Arc::new(session::Routed {
+            route: Route::Cloud(self.clone()),
             language: language.to_owned(),
         })
     }
@@ -262,7 +306,7 @@ impl Notes {
 
 pub struct Listen {
     sink: Sink,
-    writer: Arc<dyn Writer>,
+    writer: Option<Arc<dyn Writer>>,
     generation: u64,
     stage: Stage,
     session: Option<Session>,
@@ -277,6 +321,7 @@ pub struct Listen {
     backlog: usize,
     progress: (usize, usize),
     notes: Option<Notes>,
+    saving: bool,
     /// Cancels this generation's notes work when the session is replaced or dropped.
     cancel: Cancel,
 }
@@ -286,10 +331,10 @@ impl Drop for Listen {
     }
 }
 impl Listen {
-    pub fn new(writer: Arc<dyn Writer>, sink: Sink) -> Self {
+    pub fn new(sink: Sink) -> Self {
         Self {
             sink,
-            writer,
+            writer: None,
             generation: 0,
             stage: Stage::Setup,
             session: None,
@@ -304,8 +349,22 @@ impl Listen {
             backlog: 0,
             progress: (0, 0),
             notes: None,
+            saving: false,
             cancel: Cancel::default(),
         }
+    }
+    pub fn mode(&self) -> Option<Mode> {
+        self.writer.as_ref().map(|writer| writer.mode())
+    }
+    pub fn working(&self) -> bool {
+        !matches!(self.stage, Stage::Setup | Stage::Notes)
+            || self
+                .notes
+                .as_ref()
+                .is_some_and(|notes| notes.summary == SummaryState::Pending)
+    }
+    pub fn saving(&self) -> bool {
+        self.saving
     }
     pub fn stage(&self) -> Stage {
         self.stage
@@ -390,7 +449,7 @@ impl Listen {
             String::new()
         }
     }
-    pub fn start(&mut self, request: Request) -> Result<(), String> {
+    pub fn start(&mut self, request: Request, writer: Arc<dyn Writer>) -> Result<(), String> {
         if self.stage != Stage::Setup && self.stage != Stage::Notes {
             return Err("Listen is already running.".into());
         }
@@ -399,7 +458,7 @@ impl Listen {
         }
         let generation = self.generation + 1;
         let sink = self.sink.clone();
-        let transcriber = self.writer.transcriber(&request.language);
+        let transcriber = writer.transcriber(&request.language);
         let session = Session::start(
             &request.output,
             request.microphone.as_ref().map(|(id, _)| id.as_str()),
@@ -408,7 +467,9 @@ impl Listen {
         )
         .map_err(|e| e.0)?;
         // A fresh state; dropping the old one cancels its notes work.
-        let fresh = Self::new(self.writer.clone(), self.sink.clone());
+        let mut fresh = Self::new(self.sink.clone());
+        fresh.saving = self.saving;
+        fresh.writer = Some(writer);
         drop(std::mem::replace(self, fresh));
         self.generation = generation;
         self.stage = Stage::Listening;
@@ -474,6 +535,29 @@ impl Listen {
             name: notes.file_name(),
             text: notes.markdown(),
         })
+    }
+    pub fn begin_save(&mut self) -> Option<SaveRequest> {
+        if self.saving {
+            return None;
+        }
+        let request = self.save_request()?;
+        self.saving = true;
+        Some(request)
+    }
+    pub fn finish_save(
+        &mut self,
+        generation: u64,
+        revision: u64,
+        result: Result<Option<PathBuf>, String>,
+    ) -> Result<(), String> {
+        self.saving = false;
+        let Some(path) = result? else {
+            return Ok(());
+        };
+        if !self.mark_saved(generation, revision, path) && generation == self.generation {
+            return Err(CHANGED_WHILE_SAVING.into());
+        }
+        Ok(())
     }
     /// Marks the notes saved when the file holds them as they are now. False when the
     /// notes changed or were replaced while saving.
@@ -647,7 +731,7 @@ impl Listen {
         work: impl FnOnce(&dyn Writer, &Cancel, &dyn Fn(Update)) + Send + 'static,
     ) {
         let (writer, sink, generation, cancel) = (
-            self.writer.clone(),
+            self.writer.clone().expect("a session has a writer"),
             self.sink.clone(),
             self.generation,
             self.cancel.clone(),
@@ -665,7 +749,13 @@ impl Listen {
             .expect("spawn Listen notes");
     }
     /// Tries the summary again after it failed, keeping the transcript.
-    pub fn retry_summary(&mut self) {
+    pub fn can_retry(&self, mode: Mode) -> bool {
+        self.mode() == Some(Mode::Local) || mode == Mode::Cloud
+    }
+    pub fn retry_summary(&mut self, mode: Mode) {
+        if !self.can_retry(mode) {
+            return;
+        }
         let Some(notes) = &mut self.notes else {
             return;
         };
@@ -743,6 +833,9 @@ mod tests {
     /// Formats by capitalizing and never reaches the network.
     struct Offline;
     impl Writer for Offline {
+        fn mode(&self) -> Mode {
+            Mode::Cloud
+        }
         fn transcriber(&self, _: &str) -> Arc<dyn session::Transcriber> {
             unreachable!("tests never start capture")
         }
@@ -785,6 +878,9 @@ mod tests {
         }
     }
     impl Writer for Gated {
+        fn mode(&self) -> Mode {
+            Mode::Cloud
+        }
         fn transcriber(&self, _: &str) -> Arc<dyn session::Transcriber> {
             unreachable!("tests never start capture")
         }
@@ -815,7 +911,9 @@ mod tests {
         let sink: Sink = Arc::new(move |generation, update| {
             let _ = tx.lock().unwrap().send((generation, update));
         });
-        (Listen::new(writer, sink), rx)
+        let mut listen = Listen::new(sink);
+        listen.writer = Some(writer);
+        (listen, rx)
     }
     fn listen() -> (Listen, Posted) {
         listen_with(Arc::new(Offline))
@@ -959,7 +1057,7 @@ mod tests {
             !l.unsaved(),
             "diagnostics alone don't block another session"
         );
-        l.retry_summary();
+        l.retry_summary(Mode::Cloud);
         assert!(
             posted.try_recv().is_err(),
             "no summary without recovered speech"
@@ -1058,13 +1156,16 @@ mod tests {
         assert!(notes.markdown().contains("[00:00] Raw."));
         // Unsaved notes block a new session until saved or closed.
         assert_eq!(
-            l.start(Request {
-                output: String::new(),
-                output_name: String::new(),
-                microphone: None,
-                language: String::new(),
-                dictionary: Vec::new(),
-            })
+            l.start(
+                Request {
+                    output: String::new(),
+                    output_name: String::new(),
+                    microphone: None,
+                    language: String::new(),
+                    dictionary: Vec::new(),
+                },
+                Arc::new(Offline),
+            )
             .unwrap_err(),
             UNSAVED
         );
@@ -1135,13 +1236,13 @@ mod tests {
         assert_eq!(notes.summary, SummaryState::Failed("offline".into()));
         // Retrying runs the summary again with the notes still open; notes closed
         // meanwhile ignore its answer.
-        l.retry_summary();
+        l.retry_summary(Mode::Cloud);
         assert_eq!(l.stage(), Stage::Notes);
         assert_eq!(l.notes().unwrap().summary, SummaryState::Pending);
         let (generation, update) = posted.recv_timeout(WAIT).unwrap();
         l.update(generation, update);
         assert_eq!(l.stage(), Stage::Notes);
-        l.retry_summary();
+        l.retry_summary(Mode::Cloud);
         l.close_notes();
         // Either the retry was cancelled before it posted, or its answer is ignored.
         if let Ok((generation, update)) = posted.recv_timeout(QUIET) {
@@ -1200,7 +1301,7 @@ mod tests {
                 l.notes().unwrap().summary,
                 SummaryState::Failed("offline".into())
             );
-            l.retry_summary();
+            l.retry_summary(Mode::Cloud);
             gates.entered("summarize");
             if quit {
                 l.shutdown();
@@ -1240,7 +1341,7 @@ mod tests {
         // Save starts with the transcript-only notes; the retried summary lands first.
         let old = l.save_request().unwrap();
         assert!(!old.text.contains("TL;DR"));
-        l.retry_summary();
+        l.retry_summary(Mode::Cloud);
         let ready = Summary {
             tldr: "Ship it.".into(),
             ..Summary::default()
@@ -1263,6 +1364,81 @@ mod tests {
     }
 
     #[test]
+    fn a_cloud_session_never_retries_after_switching_to_local() {
+        let (mut l, posted) = listen();
+        listening(&mut l);
+        l.stage = Stage::Notes;
+        l.notes = Some(Notes {
+            details: String::new(),
+            raw: "[00:00] raw".into(),
+            formatted: None,
+            summary: SummaryState::Failed("offline".into()),
+            warning: None,
+            saved: None,
+            revision: 0,
+        });
+        l.retry_summary(Mode::Local);
+        assert!(!l.working() && posted.recv_timeout(QUIET).is_err());
+        l.retry_summary(Mode::Cloud);
+        assert!(l.working());
+        assert!(posted.recv_timeout(WAIT).is_ok());
+    }
+
+    #[test]
+    fn only_one_save_runs_at_a_time_even_across_sessions() {
+        let (mut l, _) = listen();
+        listening(&mut l);
+        l.stage = Stage::Notes;
+        l.notes = Some(Notes {
+            details: String::new(),
+            raw: "[00:00] raw".into(),
+            formatted: None,
+            summary: SummaryState::Failed("offline".into()),
+            warning: None,
+            saved: None,
+            revision: 0,
+        });
+        let first = l.begin_save().unwrap();
+        assert!(l.saving() && l.begin_save().is_none());
+        l.close_notes();
+        assert!(l.saving(), "the dialog is still open");
+        assert_eq!(
+            l.finish_save(first.generation, first.revision, Ok(Some("a.md".into()))),
+            Ok(())
+        );
+        assert!(!l.saving());
+
+        l.notes = Some(Notes {
+            details: String::new(),
+            raw: "[00:00] raw".into(),
+            formatted: None,
+            summary: SummaryState::Failed("offline".into()),
+            warning: None,
+            saved: None,
+            revision: 0,
+        });
+        for result in [Ok(None), Err("disk full".to_owned())] {
+            let request = l.begin_save().unwrap();
+            let expected = result.clone().map(|_| ());
+            assert_eq!(
+                l.finish_save(request.generation, request.revision, result),
+                expected
+            );
+            assert!(l.unsaved() && !l.saving());
+        }
+        let request = l.begin_save().unwrap();
+        l.notes.as_mut().unwrap().changed();
+        assert_eq!(
+            l.finish_save(
+                request.generation,
+                request.revision,
+                Ok(Some("b.md".into()))
+            ),
+            Err(CHANGED_WHILE_SAVING.into())
+        );
+    }
+
+    #[test]
     fn a_summary_after_saving_makes_the_notes_unsaved_again() {
         let (mut l, _) = listen();
         listening(&mut l);
@@ -1280,7 +1456,7 @@ mod tests {
         let saved = l.save_request().unwrap();
         assert!(l.mark_saved(g, saved.revision, "notes.md".into()));
         // Retrying leaves the saved file accurate until the summary arrives.
-        l.retry_summary();
+        l.retry_summary(Mode::Cloud);
         assert!(!l.unsaved());
         l.update(
             g,
@@ -1291,6 +1467,42 @@ mod tests {
         );
         assert!(l.unsaved());
         assert!(!l.mark_saved(g, saved.revision, "notes.md".into()));
+    }
+
+    #[test]
+    fn local_formatting_keeps_timestamps_gaps_and_spelled_speech() {
+        let line = |start_ms, body| Line {
+            start_ms,
+            end_ms: start_ms + 30_000,
+            body,
+        };
+        let lines = [
+            line(0, Body::Text("I write C++ and .NET.".into())),
+            line(30_000, Body::Gap("Stopped".into())),
+            line(60_000, Body::Text("C++ again".into())),
+        ];
+        let dictionary = ["C++", ".NET", "#00:00", "STOPPED", "Trans-cribed"].map(String::from);
+        let whisper = Whisper {
+            engine: crate::local::engine::Engine::new(
+                "whisper-cli".into(),
+                crate::local::engine::Origin::System,
+            ),
+            model: "m.bin".into(),
+            english: false,
+            dictionary: dictionary.to_vec(),
+        };
+        let formatted = Writer::format(
+            &whisper,
+            &lines,
+            &dictionary,
+            &Cancel::default(),
+            &|_, _| (),
+        )
+        .expect("not cancelled");
+        assert_eq!(
+            formatted.text,
+            "[00:00] I write C++ and .NET.\n\n[00:30–01:00] (not transcribed: Stopped)\n\n[01:00] C++ again"
+        );
     }
 
     /// The real cloud round trip with synthetic, nonprivate content: transcription of
@@ -1313,9 +1525,8 @@ mod tests {
                 .map(|&pair| i16::from_le_bytes(pair))
                 .collect();
             let duration_ms = pcm.len() as u64 * 1000 / 16_000;
-            let webm = crate::audio::opus::encode(&pcm).expect("encode");
             let text = Writer::transcriber(&client, "")
-                .transcribe(&webm, duration_ms)
+                .transcribe(&pcm, duration_ms, &AtomicBool::new(false))
                 .expect("transcription");
             println!("transcribed: {text}");
             assert!(!text.trim().is_empty());

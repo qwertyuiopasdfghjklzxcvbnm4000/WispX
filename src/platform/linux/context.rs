@@ -11,10 +11,7 @@
 //! stay untouched. Anything uncertain yields no context, never a guess.
 mod atspi;
 
-use crate::{
-    settings::Settings,
-    transcribe::{auth::AuthMode, cleanup::MAX_CONTEXT_CHARS},
-};
+use crate::transcribe::cleanup::MAX_CONTEXT_CHARS;
 use futures_lite::future;
 use std::{
     future::Future,
@@ -70,11 +67,6 @@ impl Capture {
             .ok()
             .flatten()
     }
-}
-
-/// Nearby text is read only when cleanup will send it.
-pub fn wanted(settings: &Settings, mode: Option<AuthMode>) -> bool {
-    settings.cleanup && settings.cleanup_context && mode == Some(AuthMode::ChatGpt)
 }
 
 /// Starts reading the text around the caret in process `pid`'s focused field.
@@ -664,22 +656,6 @@ mod tests {
         })
         .expect("next worker");
         assert_eq!(ready.finish().as_deref(), Some("text"));
-    }
-
-    #[test]
-    fn nothing_is_read_unless_cleanup_will_send_it() {
-        let on = Settings::default();
-        assert!(wanted(&on, Some(AuthMode::ChatGpt)));
-        for mode in [None, Some(AuthMode::ApiKey), Some(AuthMode::Unknown)] {
-            assert!(!wanted(&on, mode));
-        }
-        let off = |edit: fn(&mut Settings)| {
-            let mut settings = Settings::default();
-            edit(&mut settings);
-            wanted(&settings, Some(AuthMode::ChatGpt))
-        };
-        assert!(!off(|s| s.cleanup_context = false));
-        assert!(!off(|s| s.cleanup = false));
     }
 
     #[test]

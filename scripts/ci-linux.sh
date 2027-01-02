@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Native Linux verification and build, then a Windows GNU build, with only user-owned tooling.
 set -euo pipefail
+source_archive="${1:+$(realpath -m "$1")}"
 cd "$(dirname "$0")/.."
 if [[ -f "$HOME/.cargo/env" ]]; then source "$HOME/.cargo/env"; fi
 if ! command -v cargo >/dev/null 2>&1; then
@@ -49,6 +50,10 @@ if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists alsa; then
     export LIBRARY_PATH="$sysroot/usr/lib/x86_64-linux-gnu${LIBRARY_PATH:+:$LIBRARY_PATH}"
 fi
 
+export WISPX_TOOLS_DIR="$tools"
+bash scripts/build-engine.sh linux "$tools/engine-linux"
+
+python3 scripts/licenses.py --check
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
@@ -56,28 +61,40 @@ cargo test --locked
 cargo build --locked --release
 linux_exe="${CARGO_TARGET_DIR:-target}/release/WispX"
 "$linux_exe" --version
+"$linux_exe" --export-licenses "${CARGO_TARGET_DIR:-target}/licenses"
 # Paints every pill state offscreen, so the binary's fonts and renderer run without a display.
 "$linux_exe" --pill-tour "${CARGO_TARGET_DIR:-target}/pill-tour"
 
-toolchain="$tools/mingw"
-if [[ ! -x "$toolchain/usr/bin/x86_64-w64-mingw32-gcc-posix" ]]; then
-    mkdir -p "$toolchain/debs"
+toolchain="$tools/mingw-posix"
+if [[ ! -x "$toolchain/usr/bin/x86_64-w64-mingw32-g++" ]]; then
+    extracted="$(mktemp -d "$tools/mingw-posix.XXXXXX")"
+    trap 'rm -rf -- "$extracted"' EXIT
+    mkdir "$extracted/debs" "$extracted/root"
     (
-        cd "$toolchain/debs"
+        cd "$extracted/debs"
         apt-get download gcc-mingw-w64-x86-64-posix gcc-mingw-w64-x86-64-posix-runtime \
-            gcc-mingw-w64-base binutils-mingw-w64-x86-64 mingw-w64-x86-64-dev mingw-w64-common
-        for package in ./*.deb; do dpkg-deb -x "$package" "$toolchain"; done
+            g++-mingw-w64-x86-64-posix gcc-mingw-w64-base binutils-mingw-w64-x86-64 mingw-w64-x86-64-dev mingw-w64-common
+        for package in ./*.deb; do dpkg-deb -x "$package" "$extracted/root"; done
     )
-    # Debian normally creates this name through system alternatives. Keep it local.
-    ln -sf x86_64-w64-mingw32-gcc-posix "$toolchain/usr/bin/x86_64-w64-mingw32-gcc"
+    for compiler in gcc g++; do
+        ln -s "x86_64-w64-mingw32-$compiler-posix" "$extracted/root/usr/bin/x86_64-w64-mingw32-$compiler"
+    done
+    mv -T "$extracted/root" "$toolchain"
 fi
 export PATH="$toolchain/usr/bin:$PATH"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$toolchain/usr/bin/x86_64-w64-mingw32-gcc"
 export CC_x86_64_pc_windows_gnu="$toolchain/usr/bin/x86_64-w64-mingw32-gcc"
+export CXX_x86_64_pc_windows_gnu="$toolchain/usr/bin/x86_64-w64-mingw32-g++"
 export AR_x86_64_pc_windows_gnu="$toolchain/usr/bin/x86_64-w64-mingw32-ar"
 export RC_x86_64_pc_windows_gnu="$toolchain/usr/bin/x86_64-w64-mingw32-windres"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS='-C target-feature=+crt-static'
 # Linux-only sysroot settings must not leak into the Windows build.
 unset PKG_CONFIG_SYSROOT_DIR PKG_CONFIG_PATH PKG_CONFIG LIBRARY_PATH
 rustup target add x86_64-pc-windows-gnu
+bash scripts/build-engine.sh windows "$tools/engine-windows"
+export WISPX_ENGINE_DIR="$tools/engine-windows"
 cargo build --locked --release --target x86_64-pc-windows-gnu
+
+if [[ -n "$source_archive" ]]; then
+    bash scripts/source-archive.sh "$source_archive"
+fi

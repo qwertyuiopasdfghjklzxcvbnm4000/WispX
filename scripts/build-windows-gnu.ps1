@@ -21,6 +21,9 @@ $env:CC_x86_64_pc_windows_gnu = Join-Path $bin 'x86_64-w64-mingw32-gcc.exe'
 $env:AR_x86_64_pc_windows_gnu = Join-Path $bin 'ar.exe'
 $env:RC_x86_64_pc_windows_gnu = Join-Path $bin 'windres.exe'
 $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = '-C target-feature=+crt-static'
+if (-not $env:WISPX_ENGINE_DIR) {
+    Write-Warning 'WISPX_ENGINE_DIR is not set, so this WispX.exe needs whisper-cli.exe on PATH. scripts/build-engine.sh builds the bundled engine on Linux.'
+}
 rustup target add x86_64-pc-windows-gnu
 if ($LASTEXITCODE -ne 0) { throw 'Install Rust GNU target failed' }
 cargo build --locked --release --target x86_64-pc-windows-gnu

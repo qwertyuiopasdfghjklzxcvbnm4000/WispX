@@ -12,6 +12,10 @@ use crate::{
     },
     hotkey_machine::{HotkeyMachine, KeyEvent},
 };
+use rustix::{
+    event::{PollFd, PollFlags, poll},
+    io::Errno,
+};
 use std::{
     sync::{
         Arc, Mutex,
@@ -335,7 +339,8 @@ impl GrabServer for Server<'_> {
     }
 }
 struct Shared {
-    conn: RustConnection,
+    keys: RustConnection,
+    grabs: RustConnection,
     root: xproto::Window,
     wake: xproto::Window,
     xtest: Option<u16>,
@@ -354,12 +359,12 @@ impl Hook {
         sink: Sink,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let (conn, screen) = x11rb::connect(None)?;
+        let (grabs, _) = x11rb::connect(None)?;
         let root = conn.setup().roots[screen].root;
         let version = conn.xinput_xi_query_version(2, 2)?.reply()?;
         if (version.major_version, version.minor_version) < (2, 1) {
             return Err("XInput 2.1 is required for global shortcuts".into());
         }
-        // Raw events reach every root listener, regardless of grabs (XI 2.1).
         conn.xinput_xi_select_events(
             root,
             &[xinput::EventMask {
@@ -397,7 +402,8 @@ impl Hook {
         )?;
         conn.flush()?;
         let shared = Arc::new(Shared {
-            conn,
+            keys: conn,
+            grabs,
             root,
             wake,
             xtest,
@@ -464,9 +470,25 @@ impl Hook {
     }
 }
 impl Shared {
+    fn next_event(&self) -> Result<Event, Box<dyn std::error::Error>> {
+        loop {
+            while self.grabs.poll_for_event()?.is_some() {}
+            if let Some(event) = self.keys.poll_for_event()? {
+                return Ok(event);
+            }
+            let mut ready = [
+                PollFd::new(self.keys.stream(), PollFlags::IN),
+                PollFd::new(self.grabs.stream(), PollFlags::IN),
+            ];
+            match poll(&mut ready, None) {
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
     fn run(&self, sink: &Sink) {
         loop {
-            let event = match self.conn.wait_for_event() {
+            let event = match self.next_event() {
                 Ok(event) => event,
                 Err(error) => {
                     eprintln!("X11 shortcuts: {error}");
@@ -512,7 +534,7 @@ impl Shared {
     }
     fn sync(&self, control: &mut Control) -> Settled {
         let server = Server {
-            conn: &self.conn,
+            conn: &self.grabs,
             root: self.root,
         };
         let mut settled = settle(&server, control);
@@ -544,14 +566,14 @@ impl Drop for Hook {
         );
         let _ =
             self.shared
-                .conn
+                .keys
                 .send_event(false, self.shared.wake, xproto::EventMask::NO_EVENT, wake);
-        let _ = self.shared.conn.flush();
+        let _ = self.shared.keys.flush();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        let _ = self.shared.conn.destroy_window(self.shared.wake);
-        let _ = self.shared.conn.flush();
+        let _ = self.shared.keys.destroy_window(self.shared.wake);
+        let _ = self.shared.keys.flush();
     }
 }
 

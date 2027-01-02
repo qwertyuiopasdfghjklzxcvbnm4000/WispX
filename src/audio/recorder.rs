@@ -41,6 +41,11 @@ pub struct Levels {
     peak: Arc<AtomicU32>,
 }
 impl Levels {
+    pub fn fixed(level: f32) -> Self {
+        let levels = Self::default();
+        levels.level.store(level.to_bits(), Ordering::Relaxed);
+        levels
+    }
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }

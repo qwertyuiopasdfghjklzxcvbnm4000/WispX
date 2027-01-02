@@ -3,7 +3,9 @@ name = "wispx"
 version = "2.7.0"
 edition = "2024"
 rust-version = "1.92"
-description = "Hold Ctrl+Win to dictate with ChatGPT"
+description = "Private push-to-talk dictation, transcribed on your computer"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/qwertyuiopasdfghjklzxcvbnm4000/WispX"
 build = "build.rs"
 
 [[bin]]
@@ -11,23 +13,24 @@ name = "WispX"
 path = "src/main.rs"
 
 [dependencies]
-ab_glyph = "0.2"
+async-io = "2"
 base64 = "0.22"
 cpal = "0.16"
+flate2 = "1"
+fs4 = { version = "0.13", default-features = false, features = ["sync"] }
+hound = "3.5"
 httpdate = "1"
+iced = { version = "0.14", default-features = false, features = ["advanced", "canvas", "image-without-codecs", "smol", "svg", "tiny-skia", "wayland", "x11"] }
 opus-rs = "=0.1.41"
-# Slint already uses fontique; enable its supported fontconfig runtime loader.
-fontique = { version = "0.11", features = ["fontconfig-dlopen"] }
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-slint = { version = "=1.18.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-18", "unstable-winit-030"] }
+sha2 = "0.11"
 thiserror = "2"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "gzip", "json"] }
 time = { version = "0.3", features = ["formatting", "local-offset"] }
 
 [target.'cfg(windows)'.dependencies]
-hound = "3.5"
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [
   "Win32_Foundation", "Win32_Security", "Win32_System_Threading",
@@ -41,24 +44,28 @@ windows = { version = "0.62", features = [
   "Win32_Media_Audio", "Win32_Storage_FileSystem"
 ] }
 
-# Desktop integration for Linux. Versions match those Slint's winit backend already
-# pulls in, so X11, Wayland, D-Bus and clipboard code is shared rather than duplicated.
 [target.'cfg(target_os = "linux")'.dependencies]
+ab_glyph = "0.2"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
-async-io = "2"
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "file_chooser", "global_shortcuts", "remote_desktop", "screencast"] }
+fontique = { version = "0.11", features = ["fontconfig-dlopen"] }
 futures-lite = "2"
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+mundy = { version = "0.2", default-features = false, features = ["async-io", "color-scheme"] }
+rustix = { version = "1", features = ["event", "process"] }
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["calloop"] }
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 wl-clipboard-rs = "0.9"
 x11rb = { version = "0.13", features = ["randr", "resource_manager", "shape", "xfixes", "xinput", "xtest"] }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
+[dev-dependencies]
+iced_runtime = "0.14"
+
 [build-dependencies]
-fontique = { version = "0.11", features = ["fontconfig-dlopen"] }
-slint-build = "=1.18.1"
 embed-resource = "3"
+flate2 = "1"
+sha2 = "0.11"
 
 [profile.release]
 lto = "thin"

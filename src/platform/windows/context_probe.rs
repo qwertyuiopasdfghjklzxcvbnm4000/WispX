@@ -191,6 +191,11 @@ pub fn run(request: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Compare fixed synthetic prompts against the live cleanup endpoint.
 pub fn cleanup(out: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if crate::settings::SettingsStore::load()?.value.mode != crate::settings::Mode::Cloud {
+        return Err(
+            "The clean-up probe sends text to ChatGPT, and WispX is set to stay local".into(),
+        );
+    }
     let client = crate::transcribe::ChatGpt::default();
     let mut samples = Vec::new();
     for surrounding in [

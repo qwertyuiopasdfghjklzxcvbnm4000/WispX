@@ -1,4 +1,3 @@
-//! UI-thread application host. Worker results always return through Slint's event loop.
 use super::{
     clipboard, context, files,
     hook::{Hook, HookMessage},
@@ -9,67 +8,72 @@ use super::{
     tray::{Tray, TrayAction},
 };
 use crate::{
-    app::{Controller, Delivery, Dictation, DictationError, Finish, MessageKind, Pill},
-    audio::{duck, opus, sounds::Cue},
+    app::{
+        Controller, Delivery, Dictation, DictationError, Finish, Job, MessageKind, Pill,
+        StartError, Task,
+    },
+    audio::{duck, sounds::Cue},
     history::{self, HistoryStore},
     hotkey_machine::HotkeyEvent,
     listen::{self, Listen, Stage},
-    settings::{Settings, SettingsStore},
+    local::{self, EngineState, Models, engine::EngineError},
+    settings::{Mode, SettingsStore},
     stats::StatsStore,
-    transcribe::{ChatGpt, auth},
-    ui::{ListenAction, Options, OptionsHost},
+    transcribe::{Blocked, ChatGpt, Route, TranscribeError, route},
+    ui::{Activity, Command, Copied, Host, ListenAction, Model, Page},
 };
+use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use std::{
-    cell::RefCell,
-    rc::{Rc, Weak},
-    sync::Arc,
-    time::Duration,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IDOK, MB_OKCANCEL, MessageBoxW},
     core::w,
 };
-thread_local! { static APP: RefCell<Option<Rc<Runtime>>> = const { RefCell::new(None) }; }
-/// Options' Listen page, for opening it from the tray or after Stop.
-const LISTEN_PAGE: i32 = 4;
+static EVENTS: OnceLock<UnboundedSender<Event>> = OnceLock::new();
 pub enum Event {
     Hook(HookMessage),
     Instance(InstanceEvent),
     Tray(TrayAction),
-    Complete(Result<Dictation, DictationError>),
+    Complete(Job, Result<Dictation, DictationError>),
     Listen(u64, listen::Update),
+    Models(u64, local::Update),
+    ListenSaved(u64, u64, Result<Option<PathBuf>, String>),
+    Uninstall,
+}
+pub fn events() -> UnboundedReceiver<Event> {
+    let (sender, receiver) = unbounded();
+    let _ = EVENTS.set(sender);
+    receiver
 }
 pub fn post(event: Event) {
-    let _ = slint::invoke_from_event_loop(move || {
-        // Clone out of the slot: nested message loops (MessageBox, menus) dispatch more events.
-        if let Some(app) = APP.with(|app| app.borrow().clone()) {
-            app.event(event);
-        }
-    });
+    if let Some(events) = EVENTS.get() {
+        let _ = events.unbounded_send(event);
+    }
 }
 pub struct Runtime {
-    controller: RefCell<Controller>,
-    listen: Rc<RefCell<Listen>>,
+    model: Model,
+    controller: Controller,
     /// Ends a Listen capture at `listen::MAX_SESSION`.
-    listen_timer: slint::Timer,
+    listen_deadline: Option<Instant>,
     /// Brings the Listen pill back after a message shown over it.
-    pill_restore: slint::Timer,
-    store: Rc<RefCell<SettingsStore>>,
-    stats: Rc<RefCell<StatsStore>>,
-    history: Rc<RefCell<HistoryStore>>,
-    options: RefCell<Option<Rc<Options>>>,
+    pill_restore: Option<Instant>,
     hook: Hook,
     overlay: Overlay,
     tray: Tray,
     client: ChatGpt,
-    max_timer: slint::Timer,
-    recording_context: RefCell<Option<context::Capture>>,
+    warmed: bool,
+    recording_deadline: Option<Instant>,
+    recording_context: Option<context::Capture>,
+    background: bool,
 }
 impl Runtime {
     pub fn start(
         store: SettingsStore,
         background: bool,
-    ) -> Result<Rc<Self>, Box<dyn std::error::Error>> {
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let settings = store.value.clone();
         let overlay = Overlay::new(settings.idle_pill)?;
         let hook = Hook::start(
@@ -81,49 +85,57 @@ impl Runtime {
             settings.clone(),
             Arc::new(|action| post(Event::Tray(action))),
         )?;
-        let client = ChatGpt::default();
-        client.warmup();
         // Restores playback a crashed WispX left lowered.
         duck::start();
-        let listen = Listen::new(
-            Arc::new(client.clone()),
-            Arc::new(|generation, update| post(Event::Listen(generation, update))),
-        );
-        let app = Rc::new(Self {
-            controller: RefCell::new(Controller::default()),
-            listen: Rc::new(RefCell::new(listen)),
-            listen_timer: slint::Timer::default(),
-            pill_restore: slint::Timer::default(),
-            store: Rc::new(RefCell::new(store)),
-            stats: Rc::new(RefCell::new(StatsStore::load()?)),
-            history: Rc::new(RefCell::new(HistoryStore::load()?)),
-            options: RefCell::new(None),
+        let listen = Listen::new(Arc::new(|generation, update| {
+            post(Event::Listen(generation, update));
+        }));
+        let mut models = Models::load(
+            files::pick_model,
+            Arc::new(|generation, update| {
+                post(Event::Models(generation, update));
+            }),
+        )?;
+        models.look_for_engine();
+        let mut app = Self {
+            model: Model::new(
+                store,
+                StatsStore::load()?,
+                HistoryStore::load()?,
+                listen,
+                models,
+            ),
+            controller: Controller::default(),
+            listen_deadline: None,
+            pill_restore: None,
             hook,
             overlay,
             tray,
-            client,
-            max_timer: slint::Timer::default(),
-            recording_context: RefCell::new(None),
-        });
-        APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
+            client: ChatGpt::default(),
+            warmed: false,
+            recording_deadline: None,
+            recording_context: None,
+            background,
+        };
+        app.warm_up();
+        app.refresh_tray();
         if !background {
-            let pill = if auth::login().is_none() {
-                Pill::message("Sign in to the Codex app first", MessageKind::Warn, 4.0)
-            } else {
-                Pill::message(
+            let blocked = app.route().err().filter(|b| *b != Blocked::Starting);
+            app.show(match blocked {
+                Some(blocked) => Pill::message(blocked.to_string(), MessageKind::Warn, 4.0),
+                None => Pill::message(
                     format!("Hold {} to dictate", settings.hotkey),
                     MessageKind::Info,
                     2.8,
-                )
-            };
-            app.show(pill);
+                ),
+            });
+            if app.local() && blocked.is_some() {
+                app.model.send(Command::Open(None));
+            }
         }
         if !settings.first_run_done {
-            {
-                let mut store = app.store.borrow_mut();
-                store.value.first_run_done = true;
-                store.save()?;
-            }
+            app.model.settings.value.first_run_done = true;
+            app.model.settings.save()?;
             app.tray.balloon(
                 "WispX is running",
                 &format!(
@@ -135,51 +147,26 @@ impl Runtime {
         }
         Ok(app)
     }
-    pub fn shutdown() {
-        APP.with(|slot| {
-            if let Some(app) = slot.borrow_mut().take() {
-                if let Some(ui) = app.options.borrow_mut().take() {
-                    ui.cleanup();
-                }
-                app.controller.borrow_mut().cancel();
-                // Stops capture, uploads and notes requests; nothing of it is written anywhere.
-                app.listen.borrow_mut().shutdown();
-                app.max_timer.stop();
-                app.listen_timer.stop();
-                // Give lowered playback a moment to return before the process exits.
-                duck::flush(Duration::from_secs(3));
-            }
-        });
-    }
     /// Shows a pill, keeping Listen's visible while it captures: dictation's idle or
     /// finished states give way to it, and a message gives it back once it expires.
-    fn show(&self, pill: Pill) {
-        let listening = self.listen.borrow().pill();
+    fn show(&mut self, pill: Pill) {
+        let listening = self.model.listen.pill();
+        let waiting = !self.controller.recording() && self.controller.in_flight() > 0;
         let pill = match (listening, pill) {
             (Some(listening), Pill::Idle | Pill::Done | Pill::Transcribing)
-                if !self.controller.borrow().recording() =>
+                if !self.controller.recording() =>
             {
                 listening
             }
             (
-                Some(_),
+                listening,
                 Pill::Message {
                     text,
                     kind,
                     seconds,
                 },
-            ) => {
-                self.pill_restore.start(
-                    slint::TimerMode::SingleShot,
-                    Duration::from_secs_f64(seconds),
-                    || {
-                        if let Some(app) = APP.with(|app| app.borrow().clone())
-                            && let Some(pill) = app.listen.borrow().pill()
-                        {
-                            app.show(pill);
-                        }
-                    },
-                );
+            ) if listening.is_some() || waiting => {
+                self.pill_restore = Some(Instant::now() + Duration::from_secs_f64(seconds));
                 Pill::Message {
                     text,
                     kind,
@@ -192,8 +179,17 @@ impl Runtime {
             eprintln!("Overlay: {error}");
         }
     }
+    fn announce(&mut self, pill: Pill) {
+        if !self.busy() {
+            self.show(pill);
+        }
+    }
+    fn dictated(&mut self, pill: Pill) {
+        self.model.dictated(&pill, self.controller.in_flight());
+        self.show(pill);
+    }
     fn usage(&self) -> String {
-        let settings = &self.store.borrow().value;
+        let settings = &self.model.settings.value;
         let hotkey = &settings.hotkey;
         let listen = settings
             .listen_shortcut()
@@ -204,114 +200,104 @@ impl Runtime {
              {listen} → listen to computer audio and write notes."
         )
     }
-    fn refresh_tray(&self) {
+    fn refresh_tray(&mut self) {
         self.tray.update(
-            &self.store.borrow().value,
-            self.controller.borrow().last_transcript.is_some(),
-            self.listen.borrow().tray_item(),
+            &self.model.settings.value,
+            self.controller.last_transcript.is_some(),
+            self.model.listen.tray_item(),
+            route::status(&self.model.settings.value, &self.model.models),
         );
     }
     /// After any Listen change: the shortcut's Esc, the tray item, and the page.
-    fn sync_listen(&self) {
-        let capturing = self.listen.borrow().capturing();
+    fn sync_listen(&mut self) {
+        let capturing = self.model.listen.capturing();
         self.hook.set_listening(capturing);
         if !capturing {
-            self.listen_timer.stop();
+            self.listen_deadline = None;
         }
         self.refresh_tray();
-        if let Some(ui) = self.options.borrow().as_ref() {
-            ui.refresh_listen();
-        }
     }
-    fn listen_refused(self: &Rc<Self>, message: &str) {
+    fn listen_refused(&mut self, message: &str) {
         self.show(Pill::message(message, MessageKind::Warn, 3.5));
-        if let Some(ui) = self.options.borrow().as_ref() {
-            ui.listen_error(message);
-        }
+        self.model.send(Command::ListenError(message.to_owned()));
     }
-    fn start_listen(self: &Rc<Self>) {
-        if auth::login().is_none() {
-            self.listen_refused("Sign in to the Codex app first");
-            return;
-        }
-        if self.controller.borrow().recording() {
+    fn start_listen(&mut self) {
+        if self.controller.recording() {
             self.listen_refused("Finish dictating first, then start Listen.");
             return;
         }
-        if let Some(ui) = self.options.borrow().as_ref() {
-            ui.stop_test();
-        }
-        let request = listen::Request::from_settings(&self.store.borrow().value);
-        let result = self.listen.borrow_mut().start(request);
+        let writer = match self.route() {
+            Ok(route) => route.writer(),
+            Err(blocked) => {
+                self.listen_refused(&blocked.to_string());
+                return;
+            }
+        };
+        self.model.test = None;
+        let request = listen::Request::from_settings(&self.model.settings.value);
+        let result = self.model.listen.start(request, writer);
         match result {
             Ok(()) => {
                 self.cue(Cue::Start);
-                let weak = Rc::downgrade(self);
-                self.listen_timer.start(
-                    slint::TimerMode::SingleShot,
-                    listen::MAX_SESSION,
-                    move || {
-                        if let Some(app) = weak.upgrade() {
-                            app.stop_listen();
-                        }
-                    },
-                );
-                if let Some(pill) = self.listen.borrow().pill() {
-                    self.pill_restore.stop();
+                self.listen_deadline = Some(Instant::now() + listen::MAX_SESSION);
+                if let Some(pill) = self.model.listen.pill() {
+                    self.pill_restore = None;
                     if let Err(error) = self.overlay.show(pill) {
                         eprintln!("Overlay: {error}");
                     }
                 }
             }
             Err(error) => {
-                self.listen_refused(&error);
                 if error == listen::UNSAVED {
-                    self.open_options_page(LISTEN_PAGE);
+                    self.model.send(Command::Open(Some(Page::Listen)));
                 }
+                self.listen_refused(&error);
             }
         }
         self.sync_listen();
     }
-    fn stop_listen(self: &Rc<Self>) {
-        if self.listen.borrow_mut().stop() {
+    fn stop_listen(&mut self) {
+        if self.model.listen.stop() {
             self.cue(Cue::Stop);
             self.sync_listen();
-            if !self.controller.borrow().recording() {
+            if !self.controller.recording() {
                 self.show(Pill::Transcribing);
             }
-            self.open_options_page(LISTEN_PAGE);
+            self.model.send(Command::Open(Some(Page::Listen)));
         }
     }
-    fn toggle_listen(self: &Rc<Self>) {
-        let stage = self.listen.borrow().stage();
+    fn toggle_listen(&mut self) {
+        let stage = self.model.listen.stage();
         match stage {
             Stage::Listening => self.stop_listen(),
             Stage::Setup | Stage::Notes => self.start_listen(),
             _ => self.listen_refused("Listen is still writing your notes."),
         }
     }
-    fn discard_listen(self: &Rc<Self>, cue: bool) {
-        if self.listen.borrow_mut().discard() {
+    fn discard_listen(&mut self, cue: bool) {
+        if self.model.listen.discard() {
             if cue {
                 self.cue(Cue::Cancel);
             }
             self.sync_listen();
-            if !self.controller.borrow().recording() && self.controller.borrow().in_flight == 0 {
+            if !self.controller.recording() && self.controller.in_flight() == 0 {
                 self.show(Pill::Idle);
             }
         }
     }
-    fn listen_action(self: &Rc<Self>, action: ListenAction) {
+    fn handle_listen(&mut self, action: ListenAction) {
         match action {
             ListenAction::Start => self.start_listen(),
             ListenAction::Stop => self.stop_listen(),
             ListenAction::Discard => self.discard_listen(false),
             ListenAction::NewSession => {
-                self.listen.borrow_mut().close_notes();
+                self.model.listen.close_notes();
                 self.sync_listen();
             }
             ListenAction::RetrySummary => {
-                self.listen.borrow_mut().retry_summary();
+                self.model
+                    .listen
+                    .retry_summary(self.model.settings.value.mode);
                 self.sync_listen();
             }
             ListenAction::Copy(text) => {
@@ -323,77 +309,116 @@ impl Runtime {
                 }
             }
             ListenAction::Save => {
-                let Some(request) = self.listen.borrow().save_request() else {
+                let Some(request) = self.model.listen.begin_save() else {
                     return;
                 };
-                // SAFETY: only reads the foreground window handle, the Options window that was clicked.
-                let owner = unsafe { GetForegroundWindow() };
-                // The dialog runs a message loop, so a summary may arrive before it returns.
-                let result = files::choose_save_path(owner, &request.name).and_then(|path| {
-                    let Some(path) = path else {
-                        return Ok(None);
-                    };
-                    crate::settings::atomic_write(&path, request.text.as_bytes())
-                        .map(|()| Some(path))
-                        .map_err(|e| format!("Couldn't save the notes: {e}"))
+                std::thread::spawn(move || {
+                    let result = files::choose_save_path(&request.name).and_then(|path| {
+                        let Some(path) = path else {
+                            return Ok(None);
+                        };
+                        crate::settings::atomic_write(&path, request.text.as_bytes())
+                            .map(|()| Some(path))
+                            .map_err(|e| format!("Couldn't save the notes: {e}"))
+                    });
+                    post(Event::ListenSaved(
+                        request.generation,
+                        request.revision,
+                        result,
+                    ));
                 });
-                match result {
-                    Ok(Some(path)) => {
-                        let marked = self.listen.borrow_mut().mark_saved(
-                            request.generation,
-                            request.revision,
-                            path,
-                        );
-                        self.sync_listen();
-                        if !marked
-                            && request.generation == self.listen.borrow().generation()
-                            && let Some(ui) = self.options.borrow().as_ref()
-                        {
-                            ui.listen_error(listen::CHANGED_WHILE_SAVING);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        if let Some(ui) = self.options.borrow().as_ref() {
-                            ui.listen_error(&error);
-                        }
-                    }
-                }
             }
         }
     }
-    fn request_quit(self: &Rc<Self>) {
-        let blocked = self.listen.borrow().blocks_quit();
+    fn request_quit(&mut self) {
+        let blocked = self.model.listen.blocks_quit();
         if blocked {
-            self.open_options_page(LISTEN_PAGE);
+            self.model.send(Command::Open(Some(Page::Listen)));
             self.listen_refused("Save or discard your Listen session before quitting.");
         } else {
-            let _ = slint::quit_event_loop();
+            self.model.send(Command::Quit);
         }
     }
+    fn refuse_uninstall(&mut self) -> bool {
+        let models = &self.model.models;
+        let reason = if self.model.listen.blocks_quit() {
+            self.model.send(Command::Open(Some(Page::Listen)));
+            "Save or discard your Listen session before uninstalling."
+        } else if self.busy() {
+            "Finish dictating before uninstalling."
+        } else if !models.idle() {
+            "Finish or cancel the model you're adding before uninstalling."
+        } else if matches!(models.engine, EngineState::Looking) {
+            "WispX is still getting ready. Try again in a moment."
+        } else {
+            return false;
+        };
+        self.tray.balloon("WispX wasn't removed", reason, 6000);
+        true
+    }
+    fn route(&self) -> Result<Route, Blocked> {
+        Route::choose(&self.model.settings.value, &self.model.models, &self.client)
+    }
+    fn warm_up(&mut self) {
+        let cloud = !self.local();
+        if cloud && !self.warmed {
+            self.client.warmup();
+        } else if !cloud && self.warmed {
+            self.client = ChatGpt::default();
+        }
+        self.warmed = cloud;
+    }
+    fn models_changed(&mut self, generation: u64, update: local::Update) {
+        let looked = matches!(update, local::Update::Engine(_));
+        let imported = matches!(update, local::Update::Picked(_));
+        let installed = self.model.models.update(generation, update);
+        if let Some(id) = installed {
+            let name = self.model.installed(&id);
+            self.announce(Pill::message(
+                format!("{name} is ready"),
+                MessageKind::Success,
+                2.8,
+            ));
+        } else if !looked && !imported && self.model.models.problem.is_some() {
+            self.announce(Pill::message(
+                "Your speech model needs attention. Open WispX",
+                MessageKind::Warn,
+                3.5,
+            ));
+        }
+        let missing = matches!(self.model.models.engine, EngineState::Missing);
+        if looked && missing && !self.background && self.local() {
+            self.model.send(Command::Open(None));
+        }
+        self.refresh_tray();
+    }
+    fn local(&self) -> bool {
+        self.model.settings.value.mode == Mode::Local
+    }
     fn cue(&self, cue: Cue) {
-        if self.store.borrow().value.sounds {
+        if self.model.settings.value.sounds {
             sound::play(cue);
         }
     }
-    fn event(self: &Rc<Self>, event: Event) {
+    fn handle(&mut self, event: Event) {
         match event {
             Event::Hook(HookMessage::Dictation(event)) => self.hotkey(event),
             Event::Hook(HookMessage::Captured { generation, key }) => {
-                if let Some(ui) = self.options.borrow().as_ref() {
-                    ui.captured(generation, key);
-                }
+                self.model.send(Command::Captured { generation, key });
             }
             Event::Instance(InstanceEvent::Wake) | Event::Tray(TrayAction::Options) => {
-                self.open_options()
+                self.model.send(Command::Open(None));
             }
             Event::Tray(TrayAction::Listen) => self.toggle_listen(),
-            Event::Tray(TrayAction::ListenPage) => self.open_options_page(LISTEN_PAGE),
+            Event::Tray(TrayAction::ListenPage) => {
+                self.model.send(Command::Open(Some(Page::Listen)))
+            }
+            Event::Models(generation, update) => self.models_changed(generation, update),
             Event::Listen(generation, update) => {
-                let pill = self.listen.borrow_mut().update(generation, update);
+                let pill = self.model.listen.update(generation, update);
                 self.sync_listen();
                 if let Some(pill) = pill
-                    && !self.controller.borrow().recording()
+                    && !self.controller.recording()
                 {
                     self.show(pill);
                 }
@@ -402,92 +427,84 @@ impl Runtime {
                 self.request_quit();
             }
             Event::Tray(TrayAction::CopyLast) => {
-                if let Some(text) = &self.controller.borrow().last_transcript {
+                if let Some(text) = &self.controller.last_transcript {
                     let _ = clipboard::set_text(text, false);
                 }
             }
             Event::Tray(TrayAction::Help) => {
                 self.tray.balloon("WispX", &self.usage(), 7000);
             }
-            Event::Tray(TrayAction::Uninstall) => {
-                // SAFETY: a standard modal dialog uses constant strings and no borrowed callback state.
-                if unsafe {
-                    MessageBoxW(
-                        None,
-                        w!("Remove WispX from this PC?\n\nYour Codex/ChatGPT login isn't touched."),
-                        w!("Uninstall WispX"),
-                        MB_OKCANCEL,
-                    )
-                } == IDOK
-                {
-                    if let Err(error) = installer::uninstall() {
-                        self.show(Pill::message(error.to_string(), MessageKind::Error, 2.6));
-                    } else {
-                        let _ = slint::quit_event_loop();
-                    }
+            Event::ListenSaved(generation, revision, result) => {
+                let outcome = self.model.listen.finish_save(generation, revision, result);
+                self.sync_listen();
+                if let Err(error) = outcome {
+                    self.model.send(Command::ListenError(error));
                 }
             }
-            Event::Complete(result) => {
+            Event::Tray(TrayAction::Uninstall) => {
+                if self.refuse_uninstall() {
+                    return;
+                }
+                std::thread::spawn(|| {
+                    // SAFETY: a standard modal dialog uses constant strings and no borrowed callback state.
+                    if unsafe {
+                        MessageBoxW(
+                            None,
+                            w!(
+                                "Remove WispX, its settings, statistics and speech models from this PC?\n\nSaved dictation history in %LOCALAPPDATA%\\WispX, notes you saved and your Codex/ChatGPT login aren't touched."
+                            ),
+                            w!("Uninstall WispX"),
+                            MB_OKCANCEL,
+                        )
+                    } == IDOK
+                    {
+                        post(Event::Uninstall);
+                    }
+                });
+            }
+            Event::Uninstall => {
+                if self.refuse_uninstall() {
+                    return;
+                }
+                if let Err(error) = installer::uninstall() {
+                    self.show(Pill::message(error.to_string(), MessageKind::Error, 2.6));
+                } else {
+                    self.model.send(Command::Quit);
+                }
+            }
+            Event::Complete(job, result) => {
+                if !self.controller.settle(&job) {
+                    return;
+                }
                 if let Ok(dictation) = &result {
                     history::remember(
                         dictation,
-                        &self.store.borrow().value,
-                        &self.stats,
-                        &self.history,
+                        &self.model.settings.value,
+                        &mut self.model.stats,
+                        &mut self.model.history,
                     );
                 }
-                if let Some(ui) = self.options.borrow().as_ref() {
-                    ui.refresh_stats_and_history();
-                }
-                let pill = self.controller.borrow_mut().complete(result);
+                let pill = self.controller.complete(result);
+                self.model.last = self.controller.last_transcript.clone();
                 self.refresh_tray();
                 if let Some(pill) = pill {
-                    self.show(pill);
+                    self.dictated(pill);
                 }
             }
         }
     }
-    fn open_options_page(self: &Rc<Self>, page: i32) {
-        self.open_options();
-        if let Some(ui) = self.options.borrow().as_ref() {
-            ui.show_page(page);
-        }
-    }
-    fn open_options(self: &Rc<Self>) {
-        if self.options.borrow().is_none() {
-            let host = Rc::new(Host(Rc::downgrade(self)));
-            match Options::new(
-                self.store.clone(),
-                self.stats.clone(),
-                self.history.clone(),
-                Some(host),
-                false,
-            ) {
-                Ok(ui) => *self.options.borrow_mut() = Some(ui),
-                Err(error) => {
-                    self.show(Pill::message(error.to_string(), MessageKind::Error, 2.6));
-                    return;
-                }
-            }
-        }
-        if let Some(ui) = self.options.borrow().as_ref()
-            && let Err(error) = ui.show()
-        {
-            self.show(Pill::message(error.to_string(), MessageKind::Error, 2.6));
-        }
-    }
-    fn hotkey(self: &Rc<Self>, event: HotkeyEvent) {
+    fn hotkey(&mut self, event: HotkeyEvent) {
         match event {
             HotkeyEvent::ListenToggle => self.toggle_listen(),
             HotkeyEvent::ListenCancel => self.discard_listen(true),
-            HotkeyEvent::Start if self.listen.borrow().capturing() => {
+            HotkeyEvent::Start if self.model.listen.capturing() => {
                 self.hook.force_idle();
                 let stop = self
-                    .store
-                    .borrow()
+                    .model
+                    .settings
                     .value
                     .listen_shortcut()
-                    .map_or("Stop it in Options".into(), |key| {
+                    .map_or("Stop it in WispX".into(), |key| {
                         format!("Press {key} to stop it")
                     });
                 self.show(Pill::message(
@@ -497,106 +514,103 @@ impl Runtime {
                 ));
             }
             HotkeyEvent::Start => {
-                if let Some(ui) = self.options.borrow().as_ref() {
-                    ui.stop_test();
-                }
+                self.model.test = None;
+                let (model, client) = (&self.model, &self.client);
+                let settings = &model.settings.value;
                 let result = self
                     .controller
-                    .borrow_mut()
-                    .start(&self.store.borrow().value);
+                    .start(settings, || Route::choose(settings, &model.models, client));
                 match result {
                     Ok(Some(pill)) => {
-                        let settings = &self.store.borrow().value;
-                        if settings.cleanup
-                            && settings.cleanup_context
-                            && auth::login()
-                                .is_some_and(|login| login.mode == auth::AuthMode::ChatGpt)
-                        {
-                            *self.recording_context.borrow_mut() = context::begin();
+                        if self.controller.reads_nearby_text() {
+                            self.recording_context = context::begin();
                         }
-                        self.show(pill);
+                        self.dictated(pill);
                         self.cue(Cue::Start);
-                        let weak = Rc::downgrade(self);
-                        self.max_timer.start(
-                            slint::TimerMode::SingleShot,
-                            crate::app::MAX_RECORDING,
-                            move || {
-                                if let Some(app) = weak.upgrade() {
-                                    app.hook.force_idle();
-                                    app.finish();
-                                }
-                            },
-                        );
+                        self.recording_deadline = Some(Instant::now() + crate::app::MAX_RECORDING);
                     }
                     Ok(None) => {}
                     Err(error) => {
                         self.hook.force_idle();
-                        let (kind, seconds) = match error {
-                            crate::app::StartError::NoLogin => (MessageKind::Warn, 3.5),
-                            crate::app::StartError::Microphone(_) => (MessageKind::Error, 2.6),
-                        };
-                        self.show(Pill::message(error.to_string(), kind, seconds));
+                        match error {
+                            StartError::Blocked(blocked) => {
+                                if self.controller.in_flight() == 0 {
+                                    self.model.activity = Activity::Idle;
+                                }
+                                self.show(Pill::message(error.to_string(), MessageKind::Warn, 3.5));
+                                if matches!(blocked, Blocked::NoModel | Blocked::NoEngine) {
+                                    self.model.send(Command::Open(Some(Page::Dictate)));
+                                }
+                            }
+                            StartError::Microphone(_) => self.dictated(Pill::message(
+                                error.to_string(),
+                                MessageKind::Error,
+                                2.6,
+                            )),
+                        }
                     }
                 }
             }
             HotkeyEvent::Lock => {
-                if self.controller.borrow().recording() {
-                    self.show(Pill::Locked);
+                if self.controller.recording() {
+                    self.dictated(Pill::Locked);
                 }
             }
             HotkeyEvent::Release | HotkeyEvent::StopLocked => self.finish(),
             HotkeyEvent::Cancel | HotkeyEvent::CancelSilent => {
-                self.recording_context.borrow_mut().take();
-                self.max_timer.stop();
-                let pill = self.controller.borrow_mut().cancel();
+                self.recording_context.take();
+                self.recording_deadline = None;
+                let pill = self.controller.cancel();
                 if let Some(pill) = pill {
                     if event == HotkeyEvent::Cancel {
                         self.cue(Cue::Cancel);
                     }
-                    self.show(pill);
+                    self.dictated(pill);
                 }
             }
         }
     }
-    fn finish(&self) {
-        self.max_timer.stop();
+    fn finish(&mut self) {
+        self.recording_deadline = None;
         // SAFETY: the current HWND is stored as an opaque value and compared only by the paste worker.
         let target = unsafe { GetForegroundWindow() }.0 as isize;
-        let finished = self.controller.borrow_mut().finish();
+        let finished = self.controller.finish();
         let surrounding = if finished.is_some() {
-            self.recording_context.borrow_mut().take()
+            self.recording_context.take()
         } else {
             None
         };
         match finished {
             None => {}
             Some(Finish::Quiet) => {
-                if self.controller.borrow().in_flight == 0 {
-                    self.show(Pill::Idle);
-                }
+                self.dictated(self.controller.resting());
             }
             Some(Finish::TooQuiet) => {
                 self.cue(Cue::Stop);
-                self.show(Pill::message(
+                self.dictated(Pill::message(
                     "Didn't hear anything. Check your mic?",
                     MessageKind::Warn,
                     2.6,
                 ));
             }
-            Some(Finish::Upload(recorder)) => {
+            Some(Finish::Transcribe(task)) => {
                 self.cue(Cue::Stop);
-                self.show(Pill::Transcribing);
-                let client = self.client.clone();
-                let settings = self.store.borrow().value.clone();
+                self.dictated(Pill::Transcribing);
+                let Task {
+                    recorder,
+                    route,
+                    settings,
+                    job,
+                } = *task;
                 std::thread::spawn(move || {
                     let result = (|| {
                         let audio = recorder.stop()?;
-                        let text = client
+                        let text = route
                             .transcribe(
-                                &opus::encode(&audio.pcm)
-                                    .map_err(crate::transcribe::TranscribeError::from)?,
+                                &audio.pcm,
                                 audio.duration_ms,
                                 &settings.language,
+                                job.cancelled(),
                             )?
                             .trim()
                             .to_owned();
@@ -604,13 +618,10 @@ impl Runtime {
                             .filter(|_| settings.cleanup_context)
                             .and_then(context::Capture::finish)
                             .unwrap_or_default();
-                        let text = client.cleanup(
-                            text,
-                            settings.cleanup,
-                            &surrounding,
-                            &settings.dictionary,
-                        );
-                        let text = crate::transcribe::cleanup::join_context(text, &surrounding);
+                        let text = route.finish(text, &settings, &surrounding);
+                        if !job.claim() {
+                            return Err(TranscribeError::from(EngineError::Cancelled).into());
+                        }
                         let delivery = if !text.is_empty() && clipboard::paste(&text, target) {
                             Delivery::Pasted
                         } else {
@@ -622,73 +633,99 @@ impl Runtime {
                             spoken: Duration::from_millis(audio.duration_ms),
                         })
                     })();
-                    post(Event::Complete(result));
+                    post(Event::Complete(job, result));
                 });
             }
         }
     }
 }
-struct Host(Weak<Runtime>);
-impl OptionsHost for Host {
-    fn closed(&self) {
-        if let Some(app) = self.0.upgrade() {
-            app.options.borrow_mut().take();
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.controller.cancel();
+        local::engine::close();
+        self.model.listen.shutdown();
+        duck::flush(Duration::from_secs(3));
+    }
+}
+impl Host for Runtime {
+    type Event = Event;
+    fn model(&self) -> &Model {
+        &self.model
+    }
+    fn model_mut(&mut self) -> &mut Model {
+        &mut self.model
+    }
+    fn event(&mut self, event: Event) {
+        self.handle(event);
+    }
+    fn deadline(&self) -> Option<Instant> {
+        [
+            self.recording_deadline,
+            self.listen_deadline,
+            self.pill_restore,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+    fn expire(&mut self, now: Instant) {
+        if self.recording_deadline.take_if(|at| *at <= now).is_some() {
+            self.hook.force_idle();
+            self.finish();
+        }
+        if self.listen_deadline.take_if(|at| *at <= now).is_some() {
+            self.stop_listen();
+        }
+        if self.pill_restore.take_if(|at| *at <= now).is_some() {
+            if let Some(pill) = self.model.listen.pill() {
+                self.show(pill);
+            } else if !self.controller.recording() && self.controller.in_flight() > 0 {
+                self.show(Pill::Transcribing);
+            }
         }
     }
-    fn begin_capture(&self) -> u64 {
-        self.0
-            .upgrade()
-            .expect("Options belongs to the live app")
-            .hook
-            .begin_capture()
+    fn begin_capture(&mut self) -> u64 {
+        self.hook.begin_capture()
     }
-    fn cancel_capture(&self) {
-        if let Some(app) = self.0.upgrade() {
-            app.hook.cancel_capture();
-        }
+    fn cancel_capture(&mut self) {
+        self.hook.cancel_capture();
     }
     fn dictating(&self) -> bool {
-        self.0
-            .upgrade()
-            .is_some_and(|a| a.controller.borrow().recording() || a.listen.borrow().capturing())
+        self.controller.recording() || self.model.listen.capturing()
+    }
+    fn busy(&self) -> bool {
+        self.controller.busy() || self.model.listen.working()
     }
     fn startup(&self) -> bool {
         startup::enabled()
     }
-    fn set_startup(&self, enabled: bool) -> Result<(), String> {
+    fn set_startup(&mut self, enabled: bool) -> Result<(), String> {
         startup::set(enabled).map_err(|e| e.to_string())
     }
-    fn settings_changed(&self, settings: &Settings) {
-        if let Some(app) = self.0.upgrade() {
-            app.hook
-                .set_hotkeys(settings.hotkey.clone(), settings.listen_hotkey.clone());
-            app.overlay.set_idle_enabled(settings.idle_pill);
-            if !app.controller.borrow().recording() && app.controller.borrow().in_flight == 0 {
-                app.show(Pill::Idle);
-            }
-            app.refresh_tray();
+    fn settings_changed(&mut self) {
+        let settings = &self.model.settings.value;
+        self.hook
+            .set_hotkeys(settings.hotkey.clone(), settings.listen_hotkey.clone());
+        self.overlay.set_idle_enabled(settings.idle_pill);
+        self.warm_up();
+        if !self.controller.recording() && self.controller.in_flight() == 0 {
+            self.show(Pill::Idle);
+        }
+        self.refresh_tray();
+    }
+    fn listen_action(&mut self, action: ListenAction) {
+        self.handle_listen(action);
+    }
+    fn cancel_transcribing(&mut self) {
+        if let Some(pill) = self.controller.cancel_transcribing() {
+            self.cue(Cue::Cancel);
+            self.dictated(pill);
         }
     }
-    fn listen(&self) -> Option<Rc<RefCell<Listen>>> {
-        Some(self.0.upgrade()?.listen.clone())
-    }
-    fn listen_action(&self, action: ListenAction) {
-        if let Some(app) = self.0.upgrade() {
-            // Deferred: the page's own callback is still on the stack and may be replaced.
-            slint::Timer::single_shot(Duration::ZERO, move || app.listen_action(action));
-        }
-    }
-    fn copy_text(&self, id: String, text: String) {
-        if text.is_empty() {
-            return;
-        }
-        if let Some(app) = self.0.upgrade()
-            && let Err(error) = clipboard::set_text(&text, false)
-        {
-            if let Some(ui) = app.options.borrow().as_ref() {
-                ui.clear_copied(&id);
-            }
-            app.show(Pill::message(error.message(), MessageKind::Error, 2.6));
+    fn copy_text(&mut self, what: Copied, text: String) {
+        if let Err(error) = clipboard::set_text(&text, false) {
+            self.model.send(Command::CopyFailed(what));
+            self.show(Pill::message(error.message(), MessageKind::Error, 2.6));
         }
     }
 }

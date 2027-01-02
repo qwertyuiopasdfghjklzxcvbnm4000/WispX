@@ -1,9 +1,15 @@
-//! Shared Options UI; the host supplies global capture and sign-in startup actions.
 mod blur;
 mod chart;
+pub mod fixture;
+mod host;
+mod listen;
 mod options;
 #[cfg(test)]
 mod tests;
+mod theme;
 pub mod tour;
-slint::include_modules!();
-pub use options::{DesktopShortcut, ListenAction, Options, OptionsHost};
+mod view;
+mod widget;
+
+pub use host::{Activity, Command, DesktopShortcut, Host, ListenAction, Model, run};
+pub use options::{Copied, Page};

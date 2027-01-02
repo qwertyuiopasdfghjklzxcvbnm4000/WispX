@@ -17,8 +17,14 @@
   wayland,
   pipewire,
   pulseaudio,
+  whisper-cpp,
 }:
 let
+  engine = whisper-cpp.override {
+    cudaSupport = false;
+    rocmSupport = false;
+    vulkanSupport = true;
+  };
   manifest = lib.importTOML ../Cargo.toml;
   # APP_ID in src/platform/linux/mod.rs; portals find the desktop entry by it.
   appId = "io.github.qwertyuiopasdfghjklzxcvbnm4000.WispX";
@@ -42,11 +48,12 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [
       ../Cargo.lock
       ../Cargo.toml
+      ../LICENSE
       ../assets
       ../build.rs
+      ../licenses
       ../src
       ../tests
-      ../ui
     ];
   };
   cargoLock.lockFile = ../Cargo.lock;
@@ -76,7 +83,7 @@ rustPlatform.buildRustPackage {
       name = appId;
       desktopName = "WispX";
       genericName = "Dictation";
-      comment = "Hold a shortcut to dictate with ChatGPT";
+      comment = "Hold a shortcut to dictate, privately on your computer";
       exec = "WispX";
       icon = appId;
       categories = [
@@ -90,8 +97,11 @@ rustPlatform.buildRustPackage {
   # libexec keeps the process name WispX. The tools go last on PATH so installed ones win.
   postInstall = ''
     install -Dm644 assets/wispx.png $out/share/icons/hicolor/32x32/apps/${appId}.png
+    $out/bin/WispX --export-licenses $out/share/licenses/wispx
     mkdir $out/libexec
     mv $out/bin/WispX $out/libexec/WispX
+    mkdir $out/libexec/engine
+    ln -s ${lib.getExe' engine "whisper-cli"} $out/libexec/engine/whisper-cli
     makeWrapper $out/libexec/WispX $out/bin/WispX \
       --suffix PATH : ${
         lib.makeBinPath [
@@ -109,6 +119,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     inherit (manifest.package) description;
+    license = lib.licenses.gpl3Plus;
     homepage = "https://github.com/qwertyuiopasdfghjklzxcvbnm4000/WispX";
     mainProgram = "WispX";
     platforms = lib.platforms.linux;

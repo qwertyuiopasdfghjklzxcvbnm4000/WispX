@@ -13,7 +13,6 @@ pub const WIDTH: f32 = 480.0;
 pub const HEIGHT: f32 = 120.0;
 const FONT_SIZE: f32 = 15.0;
 
-/// The system UI font at semibold weight, found through fontconfig like Slint does.
 fn load_font() -> Option<FontVec> {
     use fontique::{
         Attributes, Collection, CollectionOptions, FontStyle, FontWeight, FontWidth, GenericFamily,
@@ -251,7 +250,6 @@ impl Renderer {
             );
         }
     }
-    /// The Segoe lock glyph's shape: a body with a shackle, in logical pixels.
     fn padlock(&mut self, cx: f32, cy: f32, color: Color, transform: Transform) {
         if let Some(body) = rounded(cx - 4.0, cy - 1.0, cx + 4.0, cy + 5.0, 1.2) {
             fill(&mut self.pixmap, &body, color, transform);

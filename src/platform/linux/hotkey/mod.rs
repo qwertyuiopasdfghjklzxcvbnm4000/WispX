@@ -37,6 +37,7 @@ impl DesktopStatus {
                 cancel,
                 listen,
             } => DesktopShortcut {
+                bound: true,
                 keys: keys(hold),
                 hint: format!(
                     "Hold to talk · {hands_free} for hands-free · {cancel} cancels. \
@@ -54,10 +55,11 @@ impl DesktopStatus {
                 ),
             },
             Self::Unavailable(reason) => DesktopShortcut {
+                bound: false,
                 keys: vec!["Unavailable".into()],
                 hint: format!("Global shortcuts aren't available: {reason}."),
                 listen: vec!["Unavailable".into()],
-                listen_hint: "Use Start listening in Options or the tray menu instead.".into(),
+                listen_hint: "Use Start listening in this window or the tray menu instead.".into(),
                 listen_trigger: String::new(),
             },
         }

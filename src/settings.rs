@@ -8,9 +8,20 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Mode {
+    #[default]
+    Local,
+    Cloud,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Settings {
+    #[serde(deserialize_with = "mode")]
+    pub mode: Mode,
+    #[serde(deserialize_with = "model")]
+    pub model: String,
     pub sounds: bool,
     pub idle_pill: bool,
     /// Lower other apps' playback while recording.
@@ -33,6 +44,12 @@ pub struct Settings {
     /// Save completed dictations locally for 30 days. Off by default.
     pub save_history: bool,
 }
+fn mode<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Mode, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).unwrap_or_default())
+}
+fn model<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).unwrap_or_default())
+}
 fn listen_hotkey<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Hotkey, D::Error> {
     Ok(serde_json::Value::deserialize(deserializer)?
         .as_str()
@@ -51,6 +68,8 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            mode: Mode::Local,
+            model: String::new(),
             sounds: true,
             idle_pill: true,
             lower_audio: true,
@@ -69,7 +88,6 @@ impl Default for Settings {
         }
     }
 }
-/// The UI owns the value and calls OptionsHost::settings_changed after a successful save.
 pub struct SettingsStore {
     pub value: Settings,
     path: PathBuf,
@@ -84,6 +102,9 @@ impl SettingsStore {
             .and_then(|s| serde_json::from_slice(&s).ok())
             .unwrap_or_default();
         Self { value, path }
+    }
+    pub(crate) fn folder(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new("."))
     }
     pub fn save(&mut self) -> io::Result<()> {
         self.value.dictionary =
@@ -159,19 +180,32 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         // Close even on a write/flush failure so Windows permits cleanup.
         drop(file);
         written?;
-        #[cfg(windows)]
-        {
-            crate::platform::windows::files::replace(&tmp, path)
-        }
-        #[cfg(not(windows))]
-        {
-            fs::rename(&tmp, path)
-        }
+        replace(&tmp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::platform::windows::files::replace(from, to)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+pub(crate) fn promote(from: &Path, to: &Path) -> io::Result<()> {
+    replace(from, to)?;
+    #[cfg(unix)]
+    if let Some(folder) = to.parent() {
+        fs::File::open(folder)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -210,6 +244,28 @@ mod tests {
         if let Ok(config) = config_dir() {
             assert_ne!(local, config);
         }
+    }
+
+    #[test]
+    fn transcription_stays_local_unless_the_cloud_was_chosen() {
+        for json in [
+            r#"{"Sounds":false}"#,
+            r#"{"Sounds":false,"Mode":"Nonsense"}"#,
+            r#"{"Sounds":false,"Mode":null,"Model":7}"#,
+            r#"{"Sounds":false,"Mode":"cloud"}"#,
+        ] {
+            let settings: Settings = serde_json::from_str(json).expect(json);
+            assert_eq!(settings.mode, Mode::Local, "{json}");
+            assert!(settings.model.is_empty() && !settings.sounds, "{json}");
+        }
+        let chosen = Settings {
+            mode: Mode::Cloud,
+            model: "small".into(),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&chosen).expect("serialize");
+        let back: Settings = serde_json::from_str(&json).expect("parse");
+        assert_eq!((back.mode, back.model.as_str()), (Mode::Cloud, "small"));
     }
 
     #[test]

@@ -13,6 +13,7 @@ Get-Command ffprobe, ffmpeg -ErrorAction Stop | Out-Null
 $speech = New-Object System.Speech.Synthesis.SpeechSynthesizer
 $format = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
 $wav = Join-Path $OutDir 'input.wav'
+Remove-Item -LiteralPath (Join-Path $OutDir 'selftest.webm') -ErrorAction SilentlyContinue
 try {
     $speech.SetOutputToWaveFile($wav, $format)
     $speech.Speak('This is a repeatable WispX dictation test. The quick brown fox jumps over the lazy dog.')
@@ -30,6 +31,17 @@ foreach ($check in $checks) {
     $quoted = $check.Args | ForEach-Object { '"' + $_ + '"' }
     $process = Start-Process -FilePath $Exe -ArgumentList $quoted -WindowStyle Hidden -PassThru -Wait
     if ($process.ExitCode -ne 0) { $failed = $true; Write-Warning "Failed ($($process.ExitCode)): $($check.Args -join ' ')" }
+}
+
+$settings = Join-Path $env:APPDATA 'WispX/settings.json'
+$cloud = (Test-Path -LiteralPath $settings) -and ((Get-Content -Raw -LiteralPath $settings | ConvertFrom-Json).Mode -eq 'Cloud')
+if (-not $cloud) {
+    if (Test-Path -LiteralPath (Join-Path $OutDir 'selftest.webm')) { throw 'Local mode must not encode an upload.' }
+    $line = Get-Content -LiteralPath (Join-Path $OutDir 'selftest.log') | Where-Object { $_ -match 'TRANSCRIPT .*on this computer' } | Select-Object -Last 1
+    if ($line -notmatch 'quick brown fox') { throw "The local transcript doesn't match the fixture: $line" }
+    if ($failed) { throw 'An E2E entry point failed. See selftest.log and the generated artifacts.' }
+    Write-Output 'Local transcription passed. Set WispX to ChatGPT to run the upload checks.'
+    return
 }
 
 # Inspect the exact bytes the selftest uploaded using an independent demuxer/decoder.

@@ -1,7 +1,7 @@
 //! StatusNotifierItem tray (Plasma natively; GNOME with the AppIndicator extension).
 //! Left click opens Options, like the Windows notification icon.
 use super::{APP_ID, notify};
-use crate::transcribe::auth;
+use crate::transcribe::route;
 use ksni::{
     MenuItem, ToolTip,
     blocking::{Handle, TrayMethods},
@@ -26,6 +26,7 @@ struct Item {
     has_transcript: bool,
     /// The Listen item's label, and whether it can be used now.
     listen: (&'static str, bool),
+    status: Option<&'static str>,
     sink: Sink,
 }
 pub struct Tray {
@@ -103,14 +104,7 @@ impl ksni::Tray for Item {
         };
         vec![
             note(format!("WispX · hold {}", self.hotkey)),
-            note(
-                if auth::login().is_some() {
-                    "✓ Using your ChatGPT login from Codex"
-                } else {
-                    "⚠ Not signed in. Open Codex and sign in"
-                }
-                .into(),
-            ),
+            note(self.status.unwrap_or_else(route::account).into()),
             MenuItem::Separator,
             action(self.listen.0, self.listen.1, TrayAction::Listen),
             action("Listen notes…", true, TrayAction::ListenPage),
@@ -120,7 +114,7 @@ impl ksni::Tray for Item {
                 self.has_transcript,
                 TrayAction::CopyLast,
             ),
-            action("Options…", true, TrayAction::Options),
+            action("Open WispX…", true, TrayAction::Options),
             MenuItem::Separator,
             action("How to use", true, TrayAction::Help),
             action("Quit WispX", true, TrayAction::Quit),
@@ -134,12 +128,13 @@ impl Tray {
             hotkey,
             has_transcript: false,
             listen: ("Start listening", true),
+            status: Some("Starting…"),
             sink,
         };
         let handle = match item.spawn() {
             Ok(handle) => Some(handle),
             Err(error) => {
-                eprintln!("Tray: {error}. Launch WispX again to open Options.");
+                eprintln!("Tray: {error}. Launch WispX again to open its window.");
                 None
             }
         };
@@ -148,12 +143,19 @@ impl Tray {
     pub fn available(&self) -> bool {
         self.handle.as_ref().is_some_and(|h| !h.is_closed())
     }
-    pub fn update(&self, hotkey: String, has_transcript: bool, listen: (&'static str, bool)) {
+    pub fn update(
+        &self,
+        hotkey: String,
+        has_transcript: bool,
+        listen: (&'static str, bool),
+        status: Option<&'static str>,
+    ) {
         if let Some(handle) = &self.handle {
             handle.update(|item| {
                 item.hotkey = hotkey;
                 item.has_transcript = has_transcript;
                 item.listen = listen;
+                item.status = status;
             });
         }
     }

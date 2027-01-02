@@ -1,0 +1,315 @@
+{
+  "crates": {
+    "iced_core": {"texts": ["iced.txt"]},
+    "iced_debug": {"texts": ["iced.txt"]},
+    "iced_futures": {"texts": ["iced.txt"]},
+    "iced_graphics": {"texts": ["iced.txt"]},
+    "iced_program": {"texts": ["iced.txt"]},
+    "iced_renderer": {"texts": ["iced.txt"]},
+    "iced_runtime": {"texts": ["iced.txt"]},
+    "iced_tiny_skia": {"texts": ["iced.txt"]},
+    "iced_widget": {"texts": ["iced.txt"]},
+    "iced_winit": {"texts": ["iced.txt"]},
+    "clipboard-win": {"texts": ["clipboard-win.txt"]},
+    "dasp_sample": {"texts": ["dasp.txt"]},
+    "lyon_geom": {"texts": ["lyon.txt"]},
+    "lyon_path": {"texts": ["lyon.txt"]},
+    "zune-core": {"chosen": "Zlib", "texts": ["zune.txt", "zune-zlib.txt"]},
+    "zune-jpeg": {"chosen": "Zlib", "texts": ["zune.txt", "zune-zlib.txt"]},
+    "wayland-protocols-plasma": {"license": "MIT AND LGPL-2.1-or-later"}
+  },
+  "components": [
+    {
+      "name": "WispX icons, logo, sounds and screenshots",
+      "version": "this release",
+      "license": "GPL-3.0-or-later",
+      "where": "Windows, Linux",
+      "source": "assets/icons, assets/wispx.ico, assets/wispx.png, docs/images, src/audio/sounds.rs",
+      "note": "Made for WispX. The sounds are synthesized by the program."
+    },
+    {
+      "name": "Hanken Grotesk",
+      "version": "3.013",
+      "license": "OFL-1.1",
+      "where": "Windows, Linux",
+      "source": "https://github.com/marcologous/hanken-grotesk",
+      "note": "Regular, Medium and SemiBold, cut from the variable font in Google Fonts at weights 400, 500 and 600. Their internal names were changed. The license reserves no font name.",
+      "texts": ["../../assets/fonts/HankenGrotesk-OFL.txt"]
+    },
+    {
+      "name": "Newsreader",
+      "version": "1.003",
+      "license": "OFL-1.1",
+      "where": "Windows, Linux",
+      "source": "https://github.com/productiontype/Newsreader",
+      "note": "Regular, cut from the variable font in Google Fonts at a text and a display optical size. Renamed Newsreader Text and Newsreader Display. The license reserves no font name.",
+      "texts": ["../../assets/fonts/Newsreader-OFL.txt"]
+    },
+    {
+      "name": "Iced-Icons.ttf",
+      "version": "iced_graphics 0.14.0",
+      "license": "OFL-1.1 AND MIT",
+      "where": "Windows, Linux",
+      "source": "https://github.com/iced-rs/iced/blob/3997291f318a8bc06fa522f5579836fb3feb94df/graphics/fonts/Iced-Icons.ttf",
+      "note": "A Fontello export embedded by iced. Its arrows and check mark are Font Awesome 4 outlines by Dave Gandy, matched against Fontello's copy. The remaining glyph is iced's logo.",
+      "texts": ["font-awesome.txt", "iced.txt"]
+    },
+    {
+      "name": "Cantarell Regular",
+      "version": "0.05, sctk-adwaita 0.10.1",
+      "license": "OFL-1.1",
+      "where": "Linux",
+      "source": "https://github.com/PolyMeilex/sctk-adwaita",
+      "note": "Embedded by sctk-adwaita as the fallback for window titles.",
+      "texts": ["cantarell.txt"]
+    },
+    {
+      "name": "KDE blur protocol",
+      "version": "wayland-protocols-plasma 0.3.12",
+      "license": "LGPL-2.1-or-later",
+      "where": "Linux",
+      "source": "https://invent.kde.org/libraries/plasma-wayland-protocols",
+      "note": "Copyright 2015 Martin Gräßlin and Marco Martin. winit compiles in the code generated from blur.xml, although the crate itself is labeled MIT. The full license is listed with the crate."
+    },
+    {
+      "name": ".NET random number generator",
+      "version": "System.Random",
+      "license": "MIT",
+      "where": "Windows, Linux",
+      "source": "https://github.com/dotnet/runtime",
+      "note": "src/audio/sounds.rs reimplements its seeded sequence for the sounds.",
+      "texts": ["dotnet-runtime.txt"]
+    },
+    {
+      "name": "whisper.cpp and ggml",
+      "version": "1.9.5",
+      "license": "MIT",
+      "where": "Speech engine",
+      "source": "https://github.com/ggml-org/whisper.cpp/tree/v{version}",
+      "note": "A separate program that WispX starts. Releases include it. The Nix package uses the one from nixpkgs.",
+      "texts": ["whisper.cpp.txt"]
+    },
+    {
+      "name": "tinyBLAS",
+      "version": "whisper.cpp 1.9.5",
+      "license": "MIT",
+      "where": "Speech engine",
+      "source": "ggml/src/ggml-cpu/llamafile/sgemm.cpp",
+      "texts": ["tinyblas.txt"]
+    },
+    {
+      "name": "YaRN",
+      "version": "whisper.cpp 1.9.5",
+      "license": "MIT",
+      "where": "Speech engine",
+      "source": "https://github.com/jquesnelle/yarn",
+      "note": "Adapted in ggml/src/ggml-cpu/ops.cpp.",
+      "texts": ["yarn.txt"]
+    },
+    {
+      "name": "Arm Optimized Routines",
+      "version": "whisper.cpp 1.9.5",
+      "license": "MIT OR Apache-2.0 WITH LLVM-exception",
+      "where": "Speech engine",
+      "source": "https://github.com/ARM-software/optimized-routines",
+      "note": "Adapted in ggml/src/ggml-cpu/vec.h.",
+      "texts": ["arm-optimized-routines.txt"]
+    },
+    {
+      "name": "stb_vorbis",
+      "version": "1.22, whisper.cpp 1.9.5",
+      "license": "MIT OR Unlicense",
+      "where": "Speech engine",
+      "source": "https://github.com/nothings/stb",
+      "texts": ["stb_vorbis.txt"]
+    },
+    {
+      "name": "miniaudio",
+      "version": "whisper.cpp 1.9.5",
+      "license": "MIT-0 OR Unlicense",
+      "where": "Speech engine",
+      "source": "https://github.com/mackron/miniaudio",
+      "note": "Includes dr_wav, dr_flac and dr_mp3.",
+      "texts": ["miniaudio.txt"]
+    },
+    {
+      "name": "Vulkan-Headers and Vulkan-Hpp",
+      "version": "Vulkan SDK 1.4.370.0",
+      "license": "MIT OR Apache-2.0",
+      "where": "Speech engine",
+      "source": "https://github.com/KhronosGroup/Vulkan-Hpp",
+      "note": "Headers compiled into the Vulkan backend. The Vulkan loader comes from the system.",
+      "texts": ["vulkan-mit.txt", "vulkan-hpp-apache.txt"]
+    },
+    {
+      "name": "SPIRV-Headers",
+      "version": "Vulkan SDK 1.4.370.0",
+      "license": "MIT",
+      "where": "Speech engine",
+      "source": "https://github.com/KhronosGroup/SPIRV-Headers",
+      "texts": ["spirv-headers.txt"]
+    },
+    {
+      "name": "Rust standard library",
+      "version": "1.99.1",
+      "license": "MIT OR Apache-2.0",
+      "where": "Windows, Linux",
+      "source": "https://github.com/rust-lang/rust/tree/{version}",
+      "note": "Its own notices, including those of the code it contains, are in RUST-STD.html."
+    },
+    {
+      "name": "GCC runtime libraries (libgcc, libstdc++)",
+      "version": "from the compiler used",
+      "license": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "where": "Windows, Speech engine",
+      "source": "https://gcc.gnu.org",
+      "note": "Linked statically. The GPL text is in LICENSE.",
+      "texts": ["gcc-runtime-exception.txt"]
+    },
+    {
+      "name": "mingw-w64 runtime and winpthreads",
+      "version": "from the compiler used",
+      "license": "ZPL-2.1 AND MIT AND BSD-3-Clause",
+      "where": "Windows, Speech engine for Windows",
+      "source": "https://www.mingw-w64.org",
+      "note": "Linked statically into the Windows programs. The speech engine uses winpthreads or MCF Gthread, depending on the MinGW compiler's thread model.",
+      "texts": ["mingw-w64-runtime.txt", "winpthreads.txt"]
+    },
+    {
+      "name": "MCF Gthread",
+      "version": "2.5.2",
+      "license": "LGPL-3.0-or-later WITH GCC-exception-3.1",
+      "where": "Speech engine for Windows, only when built with an MCF thread model MinGW",
+      "source": "https://github.com/lhmouse/mcfgthread/tree/v2.5-ga.2",
+      "note": "Linked statically into the speech engine inside WispX.exe when x86_64-w64-mingw32-g++ -v reports the thread model mcf, as the MinGW in nixpkgs does for local builds. Releases built by CI use a POSIX thread model MinGW, which links winpthreads and contains no MCF Gthread. The GPL text that the LGPL refers to is in LICENSE.",
+      "texts": ["mcfgthread.txt", "lgpl-3.0.txt", "gcc-runtime-exception.txt"]
+    },
+    {
+      "name": "Whisper models in GGML format",
+      "version": "5359861c739e955e79d9a303bcbc70fb988958b1",
+      "license": "MIT",
+      "where": "Downloaded when you ask",
+      "source": "https://huggingface.co/ggerganov/whisper.cpp",
+      "note": "Tiny, Base, Base English, Small, Small English, Large Turbo and Large, trained and released by OpenAI under the MIT license and converted by whisper.cpp. WispX downloads the one you choose and doesn't include any. Models you import yourself have their own licenses.",
+      "texts": ["openai-whisper.txt", "whisper.cpp.txt"]
+    },
+    {
+      "name": "glslc and CMake",
+      "version": "Vulkan SDK 1.4.370.0, CMake 3.31.9",
+      "license": "Apache-2.0 AND BSD-3-Clause",
+      "where": "Build tools",
+      "source": "https://github.com/google/shaderc, https://cmake.org",
+      "note": "Used to build the speech engine. Not distributed."
+    }
+  ],
+  "host": [
+    {
+      "name": "ALSA library",
+      "license": "LGPL-2.1-or-later",
+      "use": "Linux, linked to record and play sound",
+      "source": "https://github.com/alsa-project/alsa-lib"
+    },
+    {
+      "name": "GNU C library",
+      "license": "LGPL-2.1-or-later",
+      "use": "Linux, linked",
+      "source": "https://sourceware.org/glibc"
+    },
+    {
+      "name": "GCC runtime library (libgcc_s)",
+      "license": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "use": "Linux, linked",
+      "source": "https://gcc.gnu.org"
+    },
+    {
+      "name": "Wayland",
+      "license": "MIT",
+      "use": "Linux, loaded for windows and the pill on Wayland",
+      "source": "https://gitlab.freedesktop.org/wayland/wayland"
+    },
+    {
+      "name": "libX11, libxcb, libXcursor and libXi",
+      "license": "MIT AND X11 AND HPND-sell-variant AND MIT-open-group",
+      "use": "Linux, loaded for windows and shortcuts on X11",
+      "source": "https://gitlab.freedesktop.org/xorg/lib"
+    },
+    {
+      "name": "libxkbcommon",
+      "license": "MIT AND ISC AND X11 AND HPND AND HPND-sell-variant AND MIT-open-group",
+      "use": "Linux, loaded for keyboard layouts",
+      "source": "https://github.com/xkbcommon/libxkbcommon"
+    },
+    {
+      "name": "fontconfig",
+      "license": "HPND-sell-variant AND MIT",
+      "use": "Linux, loaded to find fonts",
+      "source": "https://gitlab.freedesktop.org/fontconfig/fontconfig"
+    },
+    {
+      "name": "Vulkan loader",
+      "license": "Apache-2.0",
+      "use": "Speech engine, linked to use the graphics card. The Vulkan driver it opens has its own license",
+      "source": "https://github.com/KhronosGroup/Vulkan-Loader"
+    },
+    {
+      "name": "PulseAudio (sound server, pactl, parec and pacat)",
+      "license": "LGPL-2.1-or-later",
+      "use": "Linux, run for Listen, lowering other audio and sounds. The server can be PipeWire instead",
+      "source": "https://gitlab.freedesktop.org/pulseaudio/pulseaudio"
+    },
+    {
+      "name": "PipeWire (pipewire-pulse and pw-cli)",
+      "license": "MIT",
+      "use": "Linux, the sound server when PulseAudio isn't, and pw-cli for lowering other audio",
+      "source": "https://gitlab.freedesktop.org/pipewire/pipewire"
+    },
+    {
+      "name": "XDG Desktop Portal and the desktop's own portal",
+      "license": "LGPL-2.1-or-later",
+      "use": "Linux, asked over D-Bus for shortcuts, typing and choosing files. Each desktop's portal has its own license",
+      "source": "https://github.com/flatpak/xdg-desktop-portal"
+    },
+    {
+      "name": "D-Bus message bus",
+      "license": "AFL-2.1 OR GPL-2.0-or-later",
+      "use": "Linux, connects WispX to the desktop services listed here",
+      "source": "https://gitlab.freedesktop.org/dbus/dbus"
+    },
+    {
+      "name": "AT-SPI",
+      "license": "LGPL-2.1-or-later",
+      "use": "Linux, asked over D-Bus for text near the cursor when you allow it",
+      "source": "https://gitlab.gnome.org/GNOME/at-spi2-core"
+    },
+    {
+      "name": "KWin and System Settings",
+      "license": "GPL-2.0-or-later",
+      "use": "Plasma, asked over D-Bus about windows, and run to change shortcuts",
+      "source": "https://invent.kde.org/plasma"
+    },
+    {
+      "name": "xdg-utils (xdg-open)",
+      "license": "MIT",
+      "use": "Linux, run to open folders",
+      "source": "https://gitlab.freedesktop.org/xdg/xdg-utils"
+    },
+    {
+      "name": "KDialog",
+      "license": "GPL-2.0-or-later",
+      "use": "Linux, run to choose files when no portal answers",
+      "source": "https://invent.kde.org/utilities/kdialog"
+    },
+    {
+      "name": "Zenity",
+      "license": "LGPL-2.0-or-later",
+      "use": "Linux, run to choose files when no portal answers and KDialog is missing",
+      "source": "https://gitlab.gnome.org/GNOME/zenity"
+    },
+    {
+      "name": "Windows system libraries, Explorer and PowerShell",
+      "license": "Proprietary",
+      "use": "Windows. System Libraries under section 1 of the GPL, and separate programs",
+      "source": "https://www.microsoft.com/windows"
+    }
+  ]
+}

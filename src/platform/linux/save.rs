@@ -20,22 +20,8 @@ pub fn choose(name: &str) -> Result<Option<PathBuf>, String> {
             .await?;
         request.response()
     });
-    let error = match portal {
-        Ok(files) => {
-            return files
-                .uris()
-                .first()
-                .and_then(|uri| file_path(uri.as_str()))
-                .map(Some)
-                .ok_or_else(|| "The file chooser picked a location WispX can't write to".into());
-        }
-        Err(ashpd::Error::Response(ResponseError::Cancelled)) => return Ok(None),
-        Err(error) => error.to_string(),
-    };
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let tools: [(&str, Vec<String>); 2] = [
+    let home = home();
+    let tools = [
         (
             "kdialog",
             vec![
@@ -54,6 +40,66 @@ pub fn choose(name: &str) -> Result<Option<PathBuf>, String> {
             ],
         ),
     ];
+    chosen(portal, tools, ", or copy the notes instead")
+}
+
+pub fn pick_model() -> Result<Option<PathBuf>, String> {
+    super::register_app();
+    let portal = futures_lite::future::block_on(async {
+        let request = SelectedFiles::open_file()
+            .title("Import a speech model")
+            .accept_label("Import")
+            .modal(true)
+            .filter(FileFilter::new("whisper.cpp models").glob("*.bin"))
+            .send()
+            .await?;
+        request.response()
+    });
+    let home = home().display().to_string();
+    let tools = [
+        (
+            "kdialog",
+            vec![
+                "--getopenfilename".into(),
+                home.clone(),
+                "*.bin|whisper.cpp models".into(),
+            ],
+        ),
+        (
+            "zenity",
+            vec![
+                "--file-selection".into(),
+                "--file-filter=*.bin".into(),
+                format!("--filename={home}/"),
+            ],
+        ),
+    ];
+    chosen(portal, tools, "")
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+}
+
+fn chosen(
+    portal: ashpd::Result<SelectedFiles>,
+    tools: [(&str, Vec<String>); 2],
+    instead: &str,
+) -> Result<Option<PathBuf>, String> {
+    let error = match portal {
+        Ok(files) => {
+            return files
+                .uris()
+                .first()
+                .and_then(|uri| file_path(uri.as_str()))
+                .map(Some)
+                .ok_or_else(|| "The file chooser picked a location WispX can't use".into());
+        }
+        Err(ashpd::Error::Response(ResponseError::Cancelled)) => return Ok(None),
+        Err(error) => error.to_string(),
+    };
     for (tool, args) in tools {
         let Ok(output) = Command::new(tool).args(&args).output() else {
             continue;
@@ -62,7 +108,7 @@ pub fn choose(name: &str) -> Result<Option<PathBuf>, String> {
         return Ok((output.status.success() && !path.is_empty()).then(|| PathBuf::from(path)));
     }
     Err(format!(
-        "No file chooser is available ({error}). Install xdg-desktop-portal, or copy the notes instead."
+        "No file chooser is available ({error}). Install xdg-desktop-portal{instead}."
     ))
 }
 

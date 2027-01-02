@@ -3,24 +3,29 @@ mod context_fixture;
 use super::overlay::Overlay;
 use crate::{
     app::{MessageKind, Pill},
-    audio::opus,
+    audio::{opus, wav},
+    local,
+    settings::{Mode, Settings},
     transcribe::{
         ChatGpt,
         auth::{self, AuthMode},
     },
 };
 use context_fixture::{ContextField, ContextWindow};
+use iced::{
+    Task,
+    futures::channel::mpsc::{UnboundedSender, unbounded},
+};
 use std::{
+    cell::RefCell,
     fs,
     io::{self, Write},
-    path::PathBuf,
-    rc::Rc,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock, atomic::AtomicBool, mpsc::SyncSender},
     thread,
     time::{Duration, Instant},
 };
-thread_local! {static OVERLAY: std::cell::RefCell<Option<Rc<Overlay>>> = const {std::cell::RefCell::new(None)};}
-thread_local! {static CONTEXT_WINDOW: std::cell::RefCell<Option<ContextWindow>> = const {std::cell::RefCell::new(None)};}
+static STEPS: OnceLock<UnboundedSender<Message>> = OnceLock::new();
 enum Step {
     Show(Pill),
     Preview,
@@ -28,46 +33,100 @@ enum Step {
     ContextOpen(ContextField, std::sync::mpsc::SyncSender<isize>),
     ContextClose,
 }
+enum Message {
+    Step(Step, SyncSender<Result<(), String>>),
+    Finished,
+}
+struct State {
+    overlay: Overlay,
+    context: Option<ContextWindow>,
+}
+impl State {
+    fn update(&mut self, message: Message) -> Task<Message> {
+        let Message::Step(step, reply) = message else {
+            return iced::exit();
+        };
+        let result = match step {
+            Step::Show(pill) => self.overlay.show(pill).map_err(|e| e.to_string()),
+            Step::Preview => self.overlay.preview_recording().map_err(|e| e.to_string()),
+            Step::Snapshot(path) => self.overlay.snapshot(&path).map_err(|e| e.to_string()),
+            Step::ContextOpen(field, sender) => ContextWindow::open(field)
+                .map(|(window, edit)| {
+                    self.context = Some(window);
+                    let _ = sender.send(edit);
+                })
+                .map_err(|e| e.to_string()),
+            Step::ContextClose => {
+                self.context = None;
+                Ok(())
+            }
+        };
+        let _ = reply.send(result);
+        Task::none()
+    }
+    fn view(&self, _: iced::window::Id) -> iced::Element<'_, Message> {
+        iced::widget::space().into()
+    }
+}
 fn step(step: Step) -> Result<(), Box<dyn std::error::Error>> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    slint::invoke_from_event_loop(move || {
-        OVERLAY.with(|o| {
-            let overlay = o.borrow();
-            let overlay = overlay
-                .as_ref()
-                .expect("selftest overlay lives through the worker");
-            let result = match step {
-                Step::Show(pill) => overlay.show(pill).map_err(|e| e.to_string()),
-                Step::Preview => overlay.preview_recording().map_err(|e| e.to_string()),
-                Step::Snapshot(path) => overlay.snapshot(&path).map_err(|e| e.to_string()),
-                Step::ContextOpen(field, sender) => ContextWindow::open(field)
-                    .map(|(window, edit)| {
-                        CONTEXT_WINDOW.with(|slot| *slot.borrow_mut() = Some(window));
-                        let _ = sender.send(edit);
-                    })
-                    .map_err(|e| e.to_string()),
-                Step::ContextClose => {
-                    CONTEXT_WINDOW.with(|slot| slot.borrow_mut().take());
-                    Ok(())
-                }
-            };
-            let _ = tx.send(result);
-        })
-    })?;
+    STEPS
+        .get()
+        .ok_or("the selftest isn't running")?
+        .unbounded_send(Message::Step(step, tx))?;
     rx.recv()?.map_err(io::Error::other)?;
     Ok(())
 }
-pub fn run(wav: PathBuf, out: PathBuf, language: String) -> Result<(), Box<dyn std::error::Error>> {
+fn finale(
+    mark: &dyn Fn(&str) -> io::Result<()>,
+    frames: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    thread::sleep(Duration::from_millis(1200));
+    step(Step::Show(Pill::Done))?;
+    mark("done")?;
+    thread::sleep(Duration::from_millis(80));
+    step(Step::Snapshot(frames.join("5-done.png")))?;
+    thread::sleep(Duration::from_millis(1420));
+    step(Step::Show(Pill::message(
+        "Copied. You switched windows, so press Ctrl + V",
+        MessageKind::Info,
+        3.0,
+    )))?;
+    mark("message")?;
+    thread::sleep(Duration::from_millis(2500));
+    step(Step::Snapshot(frames.join("6-message.png")))?;
+    step(Step::Show(Pill::message(
+        "Sign in to the Codex app first",
+        MessageKind::Warn,
+        3.0,
+    )))?;
+    mark("warn")?;
+    thread::sleep(Duration::from_millis(2500));
+    step(Step::Snapshot(frames.join("7-warn.png")))?;
+    step(Step::Show(Pill::message(
+        "Transcription failed",
+        MessageKind::Error,
+        2.6,
+    )))?;
+    mark("error")?;
+    thread::sleep(Duration::from_millis(1500));
+    step(Step::Snapshot(frames.join("8-error.png")))?;
+    mark("end")?;
+    Ok(())
+}
+pub fn run(
+    wav: PathBuf,
+    out: PathBuf,
+    settings: Settings,
+) -> Result<(), Box<dyn std::error::Error>> {
     let upload_path = out.with_extension("webm");
-    let overlay = Rc::new(Overlay::new(true)?);
-    OVERLAY.with(|o| *o.borrow_mut() = Some(overlay));
+    let overlay = Overlay::new(true)?;
+    let (steps, receiver) = unbounded();
+    let _ = STEPS.set(steps.clone());
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent)?;
     }
-    let frames = out
-        .parent()
-        .unwrap_or(std::path::Path::new("."))
-        .join("pill");
+    let frames = out.parent().unwrap_or(Path::new(".")).join("pill");
     fs::create_dir_all(&frames)?;
     let log = Arc::new(std::sync::Mutex::new(fs::File::create(out)?));
     let worker_log = log.clone();
@@ -95,19 +154,24 @@ pub fn run(wav: PathBuf, out: PathBuf, language: String) -> Result<(), Box<dyn s
             step(Step::Show(Pill::Transcribing))?;
             mark("transcribing")?;
             let start = Instant::now();
-            let reader = hound::WavReader::open(wav)?;
-            let spec = reader.spec();
-            if spec.channels != 1
-                || spec.sample_rate != 16_000
-                || spec.bits_per_sample != 16
-                || spec.sample_format != hound::SampleFormat::Int
-            {
-                return Err("Selftest input must be 16 kHz mono signed 16-bit PCM WAV".into());
-            }
-            let pcm = reader
-                .into_samples::<i16>()
-                .collect::<Result<Vec<_>, _>>()?;
+            let pcm = wav::read(&wav).map_err(|error| error.to_string())?;
             let duration_ms = pcm.len() as u64 * 1000 / 16_000;
+            if settings.mode == Mode::Local {
+                let whisper = local::offline(&settings)?;
+                let text = whisper.transcribe(&pcm, &settings.language, &AtomicBool::new(false))?;
+                mark(&format!(
+                    "TRANSCRIPT ({} ms, on this computer): {text}",
+                    start.elapsed().as_millis()
+                ))?;
+                step(Step::Snapshot(frames.join("4-transcribing.png")))?;
+                context_fixture::verify(&mark)?;
+                finale(&mark, &frames)?;
+                return if text.is_empty() {
+                    Err("The local transcript is empty".into())
+                } else {
+                    Ok(())
+                };
+            }
             let bytes = opus::encode(&pcm)?;
             fs::write(&upload_path, &bytes)?;
             mark(&format!(
@@ -118,7 +182,7 @@ pub fn run(wav: PathBuf, out: PathBuf, language: String) -> Result<(), Box<dyn s
             ))?;
             let client = ChatGpt::default();
             client.warmup();
-            let transcription = client.transcribe(&bytes, duration_ms, &language);
+            let transcription = client.transcribe(&bytes, duration_ms, &settings.language);
             match &transcription {
                 Ok(text) => mark(&format!(
                     "TRANSCRIPT ({} ms): {text}",
@@ -186,37 +250,7 @@ pub fn run(wav: PathBuf, out: PathBuf, language: String) -> Result<(), Box<dyn s
                     );
                 }
             }
-            thread::sleep(Duration::from_millis(1200));
-            step(Step::Show(Pill::Done))?;
-            mark("done")?;
-            thread::sleep(Duration::from_millis(80));
-            step(Step::Snapshot(frames.join("5-done.png")))?;
-            thread::sleep(Duration::from_millis(1420));
-            step(Step::Show(Pill::message(
-                "Copied. You switched windows, so press Ctrl + V",
-                MessageKind::Info,
-                3.0,
-            )))?;
-            mark("message")?;
-            thread::sleep(Duration::from_millis(2500));
-            step(Step::Snapshot(frames.join("6-message.png")))?;
-            step(Step::Show(Pill::message(
-                "Sign in to the Codex app first",
-                MessageKind::Warn,
-                3.0,
-            )))?;
-            mark("warn")?;
-            thread::sleep(Duration::from_millis(2500));
-            step(Step::Snapshot(frames.join("7-warn.png")))?;
-            step(Step::Show(Pill::message(
-                "Transcription failed",
-                MessageKind::Error,
-                2.6,
-            )))?;
-            mark("error")?;
-            thread::sleep(Duration::from_millis(1500));
-            step(Step::Snapshot(frames.join("8-error.png")))?;
-            mark("end")?;
+            finale(&mark, &frames)?;
             transcription?;
             Ok(())
         };
@@ -225,11 +259,24 @@ pub fn run(wav: PathBuf, out: PathBuf, language: String) -> Result<(), Box<dyn s
             let _ = mark(&format!("SELFTEST FAILED: {error}"));
         }
         let _ = finished.send(outcome);
-        let _ = slint::quit_event_loop();
+        let _ = steps.unbounded_send(Message::Finished);
     });
-    slint::run_event_loop_until_quit()?;
-    OVERLAY.with(|o| o.borrow_mut().take());
-    CONTEXT_WINDOW.with(|slot| slot.borrow_mut().take());
+    let boot = RefCell::new(Some((overlay, receiver)));
+    iced::daemon(
+        move || {
+            let (overlay, receiver) = boot.take().expect("the selftest boots once");
+            (
+                State {
+                    overlay,
+                    context: None,
+                },
+                Task::stream(receiver),
+            )
+        },
+        State::update,
+        State::view,
+    )
+    .run()?;
     result.recv()?.map_err(io::Error::other)?;
     Ok(())
 }

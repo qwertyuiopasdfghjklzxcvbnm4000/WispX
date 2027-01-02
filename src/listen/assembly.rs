@@ -130,7 +130,7 @@ impl Assembly {
                 return;
             }
             Outcome::Failed(reason) => reason,
-            Outcome::Skipped => "too many parts were waiting to upload".to_owned(),
+            Outcome::Skipped => "too many parts were waiting".to_owned(),
         };
         self.previous_text = false;
         if let Some(Line {
@@ -238,7 +238,7 @@ mod tests {
         assert_eq!(a.gaps().count(), 2);
         assert_eq!(
             a.text(),
-            "[00:00] hello\n\n[00:30–01:30] (not transcribed: No connection to ChatGPT)\n\n[02:00–02:30] (not transcribed: too many parts were waiting to upload)\n\n[02:30] hello again"
+            "[00:00] hello\n\n[00:30–01:30] (not transcribed: No connection to ChatGPT)\n\n[02:00–02:30] (not transcribed: too many parts were waiting)\n\n[02:30] hello again"
         );
         assert!(a.has_text());
         assert_eq!(clock(3_725_000), "1:02:05");

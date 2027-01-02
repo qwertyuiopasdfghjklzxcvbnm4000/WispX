@@ -30,6 +30,8 @@ pub enum TranscribeError {
     Timeout,
     #[error("Couldn't encode recording: {0}")]
     Encoding(#[from] crate::audio::opus::EncodeError),
+    #[error(transparent)]
+    Local(#[from] crate::local::engine::EngineError),
     #[error("{message}")]
     Server { message: String },
 }

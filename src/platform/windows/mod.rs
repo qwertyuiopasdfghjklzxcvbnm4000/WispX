@@ -4,7 +4,6 @@ pub mod context;
 pub mod context_probe;
 pub mod duck;
 pub mod files;
-pub mod fonts;
 pub mod hook;
 pub mod input;
 pub mod installer;

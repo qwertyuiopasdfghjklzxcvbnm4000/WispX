@@ -1,5 +1,5 @@
 {
-  description = "WispX, push-to-talk dictation with ChatGPT";
+  description = "WispX, private push-to-talk dictation";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
